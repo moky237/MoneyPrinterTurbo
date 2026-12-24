@@ -66,9 +66,14 @@ def plan(samples: list[Sample], src_w: int, src_h: int, mode: str = "auto") -> l
         if not main_tracks:
             seg_id += 1
             grp = _tiny_group(ss, crop_w_norm)
+            pair = None if grp else _tiny_pair(ss)
             if grp:
                 gx, gy, gz = grp
                 keys += [Key(t=smp.t, layout="single", cx=gx, cy=gy, zoom=gz, segment=seg_id) for smp in ss]
+            elif pair:   # duas pessoas longe uma da outra no plano muito aberto: split com zoom, cada uma na metade
+                (lx, ly), (rx, ry), z = pair
+                keys += [Key(t=smp.t, layout="split", cx=lx, cy=ly, cx2=rx, cy2=ry, zoom=z, segment=seg_id)
+                         for smp in ss]
             else:
                 keys += [Key(t=smp.t, layout="fit", segment=seg_id) for smp in ss]
             continue
@@ -157,6 +162,27 @@ def _tiny_group(ss: list[Sample], crop_w_norm: float) -> tuple[float, float, flo
         return None
     zoom = min(GROUP_MAX_ZOOM, max(1.0, crop_w_norm / need))
     return round((left + right) / 2, 4), round(cy, 4), round(zoom, 3)
+
+
+def _tiny_pair(ss: list[Sample]) -> tuple[tuple[float, float], tuple[float, float], float] | None:
+    """Plano muito aberto com duas pessoas distantes: posições (esquerda, direita) e zoom do split, ou None.
+    Exige as duas vistas na maioria das amostras (senão não dá para garantir que ninguém fica de fora)."""
+    lefts, rights, hs = [], [], []
+    for smp in ss:
+        bs = sorted(list(smp.tiny) + [(f.x, f.y, f.w, f.h) for f in smp.faces], key=lambda b: b[0] + b[2] / 2)
+        if len(bs) < 2:
+            continue
+        lefts.append((bs[0][0] + bs[0][2] / 2, bs[0][1] + bs[0][3] / 2))
+        rights.append((bs[-1][0] + bs[-1][2] / 2, bs[-1][1] + bs[-1][3] / 2))
+        hs += [bs[0][3], bs[-1][3]]
+    if len(lefts) < 0.5 * len(ss):
+        return None
+    lx, ly = _median([p[0] for p in lefts]), _median([p[1] for p in lefts])
+    rx, ry = _median([p[0] for p in rights]), _median([p[1] for p in rights])
+    if rx - lx < 0.1:
+        return None
+    zoom = min(SPLIT_MAX_ZOOM, max(1.0, SPLIT_FACE_H * 0.82 / max(_median(hs), 1e-3)))
+    return (round(lx, 4), round(ly, 4)), (round(rx, 4), round(ry, 4)), round(zoom, 3)
 
 
 def _turns(ss: list[Sample], tracks: tuple[int, int]) -> list[tuple[int, float]]:

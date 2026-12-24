@@ -216,9 +216,11 @@ def test_very_wide_shot_group_crop_only_when_everyone_is_seen():
     assert {k.layout for k in keys} == {"single"} and 0.48 < keys[0].cx < 0.54 and keys[0].zoom > 1.0
     # só 1 rosto visto: pode haver alguém de perfil que o detector não pegou -> quadro inteiro (fit)
     assert {k.layout for k in camera.plan(shot(close_pair[:1]), 1920, 1080)} == {"fit"}
-    # dois rostos longe demais para um recorte vertical -> fit
+    # dois rostos longe demais para um recorte vertical -> split com zoom, esquerda em cima
     far = [(0.33, 0.45, 0.025, 0.04), (0.65, 0.45, 0.025, 0.04)]
-    assert {k.layout for k in camera.plan(shot(far), 1920, 1080)} == {"fit"}
+    keys = camera.plan(shot(far), 1920, 1080)
+    assert {k.layout for k in keys} == {"split"} and keys[0].cx < 0.5 < keys[0].cx2
+    assert keys[0].zoom == camera.SPLIT_MAX_ZOOM
 
 
 # ------------------------------------------------------------------ casos da revisão independente
@@ -356,3 +358,35 @@ def test_render_window_keeps_last_word_and_never_reaches_neighbors():
     assert 12.08 <= r1 < 12.2                                          # a última palavra respira, sem pegar "Depois"
     r0, r1 = render_window(clip, allw[1:3], 10.0, 12.0)                # sem vizinhas: respiro cheio
     assert r0 == pytest.approx(9.95) and r1 == pytest.approx(12.38)
+
+
+def test_multiscale_pass_only_on_shots_that_need_it():
+    import numpy as np
+    from cortes.edit import vision
+
+    class FakeDet:
+        """Simula a alta resolução: acha as DUAS pessoas (a 640 px só uma aparecia)."""
+        last_tiny_boxes = []
+        def __call__(self, img):
+            self.last_tiny_boxes = [(0.32, 0.43, 0.026, 0.045), (0.64, 0.43, 0.029, 0.045)]
+            return []
+    asked = []
+
+    def frames(a, b, fps):
+        asked.append((round(a, 2), round(b, 2), fps))
+        n = int((b - a) * fps)
+        return [(i / fps, np.zeros((4, 4, 3), np.uint8)) for i in range(n)]
+
+    close = [Sample(t=i / 8, faces=[Face(0.4, 0.2, 0.2, 0.35, 0.9, track=0)], shot=0) for i in range(40)]
+    wide = [Sample(t=5 + i / 8, faces=[], shot=1, tiny_faces=1, tiny=[(0.32, 0.43, 0.026, 0.045)])
+            for i in range(80)]
+    insert = [Sample(t=15 + i / 8, faces=[], shot=2) for i in range(40)]          # ninguém: não gasta passe
+    archive = [Sample(t=20 + i / 8, faces=[], shot=3, tiny=[(0.5, 0.4, 0.02, 0.04)], boxed=True)
+               for i in range(40)]                                               # imagem de arquivo: não enquadra
+    samples = close + wide + insert + archive
+    info = vision.refine_wide_shots("x.mp4", 100.0, samples, detector=FakeDet(), frames=frames)
+    assert info["shots"] == 1 and len(asked) == 1 and asked[0][0] == 105.0     # só o plano muito aberto
+    assert info["frames"] <= vision.HIRES_MAX_FRAMES
+    assert all(len(s.tiny) == 2 for s in wide) and all(len(s.tiny) == 0 for s in insert)
+    keys = [k for k in camera.plan(samples, 1920, 1080) if 5 <= k.t < 15]
+    assert {k.layout for k in keys} == {"split"}                               # antes: fit

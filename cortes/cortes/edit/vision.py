@@ -216,6 +216,7 @@ def analyze(path: str, start: float, end: float, speech: list[tuple[float, float
         abs_t = start + t
         samples.append(Sample(t=t, faces=faces, shot=shot, speaking=any(a <= abs_t <= b for a, b in speech),
                               tiny_faces=det.last_tiny, tiny=list(det.last_tiny_boxes), boxed=is_boxed(img)))
+    ms = refine_wide_shots(path, start, samples)
     _active_speaker(samples)
     tracks = {}
     for smp in samples:
@@ -231,7 +232,64 @@ def analyze(path: str, start: float, end: float, speech: list[tuple[float, float
     n = max(1, len(samples))
     return {"samples": samples, "shots": shot + 1, "tracks": sorted(tracks.values(), key=lambda x: -x["n"]),
             "face_coverage": round(sum(1 for x in samples if x.faces) / n, 3),
-            "multi_face_ratio": round(sum(1 for x in samples if len(x.faces) >= 2) / n, 3), "fps": ANALYSIS_FPS}
+            "multi_face_ratio": round(sum(1 for x in samples if len(x.faces) >= 2) / n, 3), "fps": ANALYSIS_FPS,
+            "multiscale": ms}
+
+
+# --------------------------------------------------------------------------- multiescala no plano muito aberto
+HIRES_W = 1920          # resolução original de uma fonte 1080p; medido (2026-12-24, plano muito aberto real):
+                        # 640 px achou as 2 pessoas em 0/13 e 2/18 quadros; 1920 px em 13/13 e 18/18, sem rosto
+                        # falso em close, animação ou imagem de arquivo. ~240 ms/quadro na CPU (5x o de 640 px)
+HIRES_FPS = 2.0         # gente sentada em plano aberto quase não se mexe
+HIRES_MAX_FRAMES = 16   # teto por plano (custo previsível)
+
+
+def needs_hires(ss: list[Sample]) -> bool:
+    """Plano sem pessoa enquadrável estável (nenhuma faixa em ≥ 30% das amostras), mas com sinal de gente."""
+    if len(ss) < 4:
+        return False
+    counts: dict[int, int] = {}
+    for smp in ss:
+        for f in smp.faces:
+            counts[f.track] = counts.get(f.track, 0) + 1
+    if any(n >= max(2, 0.3 * len(ss)) for n in counts.values()):
+        return False
+    if sum(1 for smp in ss if smp.boxed) > 0.5 * len(ss):
+        return False   # inserção em outro formato: não é para enquadrar
+    return sum(1 for smp in ss if smp.faces or smp.tiny) >= 0.3 * len(ss)
+
+
+def refine_wide_shots(path: str, start: float, samples: list[Sample], detector=None, frames=None) -> dict:
+    """2º passe em resolução alta só nos planos que precisam: grava as pessoas achadas em `Sample.tiny`.
+
+    `frames(a, b, fps)` (testes) devolve [(t relativo a `a`, imagem)]; padrão = decodificar a fonte."""
+    import time
+    t0 = time.perf_counter()
+    shots: dict[int, list[Sample]] = {}
+    for smp in samples:
+        shots.setdefault(smp.shot, []).append(smp)
+    todo = [ss for ss in shots.values() if needs_hires(ss)]
+    if not todo:
+        return {"shots": 0, "frames": 0, "seconds": 0.0}
+    det = detector or FaceDetector()
+    frames = frames or (lambda a, b, fps: iter_frames(path, a, b, width=HIRES_W, fps=fps))
+    n_frames = 0
+    for ss in todo:
+        a, b = ss[0].t, ss[-1].t + 1.0 / ANALYSIS_FPS
+        fps = min(HIRES_FPS, HIRES_MAX_FRAMES / max(b - a, 1e-3))
+        found: list[tuple[float, list]] = []
+        for t, img in frames(start + a, start + b, fps):
+            faces = det(img)
+            found.append((a + t, [(f.x, f.y, f.w, f.h) for f in faces] + list(det.last_tiny_boxes)))
+            n_frames += 1
+        if not found:
+            continue
+        for smp in ss:   # cada amostra herda a detecção de alta resolução mais próxima no tempo
+            boxes = min(found, key=lambda fb: abs(fb[0] - smp.t))[1]
+            if len(boxes) > len(smp.tiny) + len(smp.faces):
+                smp.tiny = list(boxes)
+                smp.tiny_faces = len(boxes)
+    return {"shots": len(todo), "frames": n_frames, "seconds": round(time.perf_counter() - t0, 1)}
 
 
 def assign_tracks(faces: list[Face], active: dict[int, tuple[Face, float]], t: float, next_track: int) -> int:

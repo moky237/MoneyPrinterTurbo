@@ -44,9 +44,16 @@ Demo: `ingest` → `transcribe` → `analyze` → `render` (ver "Demo ponta a po
 - Cortes antigos (8–11, 13–17) continuam renderizados no banco; o 14 contém o trecho de arquivo e o 11 a animação:
   **não aprovar** (o painel mostra o alerta do QA no 11; no 14 o alerta só existe para renders novos).
 
+### EDT-08 — multiescala no plano muito aberto (mesma sessão, depois do commit d8ac5cf)
+- Sem API, chave ou modelo novo: o mesmo YuNet roda de novo em 1920 px só nos planos sem pessoa enquadrável estável.
+- Medido: as duas pessoas apareciam em 0/13 e 2/18 quadros a 640 px; 13/13 e 18/18 a 1920 px; nenhum rosto falso em
+  close, animação ou imagem de arquivo.
+- Re-render dos cortes 21–23: **fit 76/45/61 amostras → 0** (viraram split com zoom, as duas pessoas em quadro),
+  QA 100 nos três, passe extra 3,2–4,5 s por corte (11–19 quadros), pico de memória 1,6 GB. 135 testes.
+
 ### Limites honestos
 - Terceiros com rosto no MESMO formato (ex.: reportagem 16:9 inserida) ainda passam; a revisão humana continua.
-- Plano muito aberto com pessoa de perfil não detectada: fit (EDT-08 propõe detecção em 960 px nesses planos).
+- Plano muito aberto com uma pessoa só ou com alguém que nem em 1920 px aparece: continua fit.
 - O corte 19 foi escolha da IA começando em "É, eu apresente isso…" (depende do contexto); o avaliador deu 85.
 
 ## 2026-12-24 — Sessão 2 (Fase 2 concluída no código, Fases 3 e 4, painel, radar autônomo)

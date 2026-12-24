@@ -164,5 +164,7 @@ em cena (tela, slides), registrado em `analysis.stats.visual_check`. A mesma var
 barras pretas (imagem de arquivo 4:3, cinema), porque inserção de terceiros COM gente passava (caso real). Barras em
 mais de 50% do vídeo = formato da fonte, não inserção. Render com respiro de 0,05 s/0,30 s em volta das palavras,
 limitado pelas palavras vizinhas que ficaram fora (a última palavra com duração ~0 do whisper era engolida).
+**Adendo (EDT-08):** plano sem pessoa enquadrável estável recebe 2º passe do mesmo detector na resolução original
+(só nesses planos, por custo: ~240 ms/quadro contra ~46 ms a 640 px).
 **Regra do projeto, não exigência oficial:** "sem rosto" é só indício de material de terceiros; a decisão de
 direitos continua com a licença (ADR-013) e a revisão humana. O QA do render mantém o alerta.

@@ -154,9 +154,11 @@ Hoje assuntos são termos; juntar variações ("Milei", "Javier Milei") com embe
 - **EDT-03** Falante ativo e layouts single/split/fit — `done` P1 (heurística de boca; diarização de áudio: TRX-05).
   Plano aberto: faixas por distância (rosto pequeno não fragmenta mais: 38 → 12 faixas num corte real), split com
   zoom até 1,8× quando os dois rostos são pequenos, recorte de grupo no plano muito aberto só com ≥ 2 pessoas vistas.
-  Limite: plano muito aberto com alguém de perfil (não detectado) continua em fit. Possível melhora: detectar em
-  960 px só nesses planos (EDT-08).
-- **EDT-08** Detecção multiescala no plano muito aberto — `todo` P2 (rosto < 3% da largura, de perfil, some a 640 px).
+- **EDT-08** Detecção multiescala no plano muito aberto — `done` P2. Plano sem pessoa enquadrável estável ganha um
+  2º passe na resolução original (1920 px, 2 qps, até 16 quadros por plano). Medido no vídeo real: as duas pessoas
+  apareciam em 0/13 e 2/18 quadros a 640 px e em 13/13 e 18/18 a 1920 px, sem rosto falso em close, animação ou
+  imagem de arquivo. Duas pessoas distantes → split com zoom; juntas → recorte de grupo; uma só → fit. Custo real:
+  +2,8 a 5,6 s por corte. Sem API nem modelo novo (o mesmo YuNet).
 - **EDT-04** Áudio: loudnorm 2 passos −14 LUFS, pausas removidas — `done` P1. Denoise: `todo` P2.
 - **EDT-05** Legendas ASS por palavra, destaque, área segura, hook e crédito — `done` P0. Presets por canal: `todo` P1.
 - **EDT-06** Render 1080×1920 NVENC (libx264 reserva) — `done` P0.
