@@ -61,3 +61,23 @@ Hoje o worker fala direto com o banco (mesma máquina ou rede privada). Para o P
 o Postgres: endpoint HTTP na API (`/workers/claim`, `/heartbeat`, `/complete`, `/fail`, upload de artefatos),
 autenticação por token por worker, mesmo protocolo de lease já testado em `jobs.py`. Artefatos grandes (mídia)
 trafegam por armazenamento compatível com S3 (MinIO na VPS) ou SMB na rede privada.
+
+## Atualização 2026-12-24 (sessão 2): módulos e fronteiras
+Quatro etapas separadas, sem atalho entre elas (ADR-012):
+```
+DESCOBERTA (qualquer canal público)      AUTORIZAÇÃO (humana)        PRODUÇÃO (só autorizado)              PUBLICAÇÃO (desligada)
+trends/autodiscover  perfis → busca,     rights.license-add          media/ingest   can_process + SHA-256   rights.check_publication
+  em alta, perfil de canal, histórico    (evidência + hash)          transcribe     assert_can_process      refeita no envio (Fase 5)
+trends/sources  qualidade, frequência,                               selection/llm  assert_can_process
+  rebaixa, expande, canal pequeno                                    edit/produce   assert_can_process + status
+trends/topics  assuntos e saturação                                  edit/qa        alertas para humano
+trends/score   Trend Score (trava ADR-011)                           api + web      revisão: aprovar/rejeitar → aprendizado da fonte
+```
+- `cortes/llm/`: provedores (Gemini real; Anthropic/OpenAI/Ollama por contrato), roteador com cadeias reserva,
+  cache, orçamento e log em sessão própria. Todo conteúdo externo passa por `untrusted()`.
+- `cortes/analysis/`: unidades de frase e fronteiras de assunto (sem IA).
+- `cortes/edit/`: visão, câmera, EDL, áudio, legendas, render, QA, orquestração (`produce.py`).
+- `cortes/api/` + `cortes/web/`: painel local (ADR-013), `python -m cortes.cli panel` → http://127.0.0.1:8765.
+- Agendamento: `python -m cortes.cli tick` enfileira tarefas periódicas idempotentes; `worker` as executa.
+- GPU: o código não assume CUDA. Whisper e visão na CPU; NVENC para codificar. A GTX 1070, quando instalada, entra
+  como worker com capacidade `gpu` (Whisper `cuda` exige cuBLAS/cuDNN: TRX-03).

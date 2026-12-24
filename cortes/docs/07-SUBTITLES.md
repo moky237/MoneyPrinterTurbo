@@ -1,6 +1,9 @@
 # 07 — Legendas
 
-**Estado:** desenho (Fase 4).
+**Estado (2026-12-24, sessão 2):** implementado em `cortes/edit/captions.py`: ASS por palavra com destaque da
+palavra falada (amarelo), blocos de até 3 palavras/2 linhas, Montserrat ExtraBold (OFL, em `assets/fonts`),
+área segura de Shorts (topo 288, base 672, esquerda 65, direita 192 px), hook no topo nos primeiros segundos,
+crédito da licença no topo durante todo o corte. Presets por canal: pendente (EDT-05).
 
 - **Motor próprio gerando ASS** (Advanced SubStation Alpha) renderizado pela libass no ffmpeg. Vantagens: fontes
   próprias, contorno/sombra, karaokê por palavra (`\k`, `\kf`), animação (`\t` para escala/cor), posicionamento

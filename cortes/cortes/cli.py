@@ -19,7 +19,7 @@ from . import rights
 from .clock import utcnow
 from .config import get_settings
 from .db import audit, init_db, session_scope
-from .models import Channel, Job, License, Source, Video
+from .models import Channel, DiscoveryProfile, Job, License, Source, Topic, TopicSnapshot, Video
 
 
 def _p(obj) -> None:
@@ -143,9 +143,148 @@ def cmd_discover(a) -> None:
                 print(f"{src.external_id}: {len(new)} vídeos novos")
         elif a.action == "due":
             _p(discovery.poll_due(s, yt))
+        elif a.action == "auto":
+            from .trends import autodiscover, topics
+            for prof in s.scalars(select(DiscoveryProfile).where(DiscoveryProfile.active.is_(True))).all():
+                print(prof.name, json.dumps(autodiscover.run_profile(s, yt, prof), ensure_ascii=False))
+            print("assuntos:", len(topics.update_topics(s)))
+
+
+def cmd_profile_add(a) -> None:
+    with session_scope() as s:
+        p = s.scalar(select(DiscoveryProfile).where(DiscoveryProfile.name == a.name)) or DiscoveryProfile(name=a.name)
+        p.niche = a.niche
+        p.keywords = [k.strip() for k in a.keywords.split(",") if k.strip()]
+        p.negative_keywords = [k.strip() for k in a.negative.split(",") if k.strip()]
+        p.region, p.language = a.region, a.language
+        p.trending_categories = [c.strip() for c in a.categories.split(",") if c.strip()]
+        p.searches_per_run, p.max_monitored_sources = a.searches_per_run, a.max_monitored
+        s.add(p)
+        s.flush()
+        audit(s, "profile.upsert", actor=a.actor, entity_type="discovery_profile", entity_id=str(p.id))
+        print(f"perfil {p.id} {p.name}: {len(p.keywords)} palavras-chave")
+
+
+def cmd_profile_list(a) -> None:
+    with session_scope() as s:
+        _p([{"id": p.id, "name": p.name, "niche": p.niche, "keywords": p.keywords, "region": p.region,
+             "active": p.active, "last": (p.state or {}).get("last_stats")} for p in s.scalars(select(DiscoveryProfile))])
+
+
+def cmd_topics(a) -> None:
+    from .trends import topics
+    with session_scope() as s:
+        if a.refresh:
+            topics.update_topics(s)
+        rows = s.scalars(select(Topic).where(Topic.last_score.is_not(None))
+                         .order_by(Topic.last_score.desc()).limit(a.limit)).all()
+        out = []
+        for t in rows:
+            snap = s.scalar(select(TopicSnapshot).where(TopicSnapshot.topic_id == t.id)
+                            .order_by(TopicSnapshot.taken_at.desc()).limit(1))
+            out.append({"topic": t.label, "kind": t.kind, "score": t.last_score,
+                        "videos": snap.videos if snap else None, "channels": snap.channels if snap else None,
+                        "early": (snap.details or {}).get("early") if snap else None})
+        _p(out)
+
+
+def cmd_ingest(a) -> None:
+    from .media.ingest import ingest_file
+    with session_scope() as s:
+        m = ingest_file(s, a.path, source_id=a.source_id, video_external_id=a.video, title=a.title,
+                        language=a.language, in_place=a.in_place, actor=a.actor)
+        _p({"media_id": m.id, "sha256": m.sha256[:16], "duration_s": m.duration_s, "size": f"{m.width}x{m.height}",
+            "fps": m.fps, "origin": m.origin, "license_id": m.license_id, "path": m.path})
+
+
+def cmd_transcribe(a) -> None:
+    import time as _t
+    from .models import MediaAsset
+    from .transcribe.whisper import WhisperConfig, transcribe_asset
+    with session_scope() as s:
+        m = s.get(MediaAsset, a.media_id)
+        t0 = _t.perf_counter()
+        last = [0.0]
+
+        def prog(p, msg):
+            if _t.perf_counter() - last[0] > 30:
+                print(f"{p:.0%} {msg}", flush=True); last[0] = _t.perf_counter()
+        tr = transcribe_asset(s, m, WhisperConfig(size=a.model), progress=prog)
+        _p({"transcript_id": tr.id, "model": tr.model, "language": tr.language, "words": tr.words,
+            "seconds": tr.seconds, "rtf": tr.rtf, "wall_s": round(_t.perf_counter() - t0, 1), "path": tr.path})
+
+
+def cmd_analyze(a) -> None:
+    import time as _t
+    from .llm import get_router
+    from .llm.router import usage_since
+    from .models import Clip, MediaAsset, Transcript
+    from .selection.pipeline import SelectionConfig, select_clips
+    with session_scope() as s:
+        m = s.get(MediaAsset, a.media_id)
+        tr = s.scalar(select(Transcript).where(Transcript.media_id == m.id).order_by(Transcript.id))
+        since = utcnow()
+        t0 = _t.perf_counter()
+        an = select_clips(s, m, tr, get_router(s), SelectionConfig(min_s=a.min_s, max_s=a.max_s),
+                          progress=lambda p, msg: print(f"{p:.0%} {msg}", flush=True))
+        clips = s.scalars(select(Clip).where(Clip.analysis_id == an.id).order_by(Clip.viral_score.desc())).all()
+        _p({"analysis_id": an.id, "wall_s": round(_t.perf_counter() - t0, 1), "stats": {k: v for k, v in an.stats.items()
+            if k != "rejected_by_code"}, "rejected_by_code": an.stats.get("rejected_by_code"),
+            "llm": usage_since(s, since),
+            "clips": [{"id": c.id, "status": c.status, "final": c.viral_score, "judge": c.judge_score,
+                       "t": f"{c.start_s:.1f}-{c.end_s:.1f}", "dur": round(c.end_s - c.start_s, 1), "title": c.title,
+                       "hook": c.hook, "verdict": c.judge.get("verdict"), "why": c.reject_reason} for c in clips]})
+
+
+def cmd_render(a) -> None:
+    import threading
+    import time as _t
+    import psutil
+    from .edit.produce import produce_clip
+    from .models import Clip
+    proc, peak = psutil.Process(), [0]
+
+    def watch():
+        while True:
+            rss = proc.memory_info().rss + sum(c.memory_info().rss for c in proc.children(recursive=True))
+            peak[0] = max(peak[0], rss); _t.sleep(0.5)
+    threading.Thread(target=watch, daemon=True).start()
+    with session_scope() as s:
+        ids = [int(x) for x in a.clip_ids.split(",")] if a.clip_ids else [
+            c.id for c in s.scalars(select(Clip).where(Clip.media_id == a.media, Clip.status == "selected")
+                                    .order_by(Clip.viral_score.desc()))]
+        for cid in ids:
+            c = produce_clip(s, s.get(Clip, cid), refine_model=None if a.no_refine else a.refine,
+                             remove_pauses=not a.keep_pauses, layout_mode=a.layout)
+            _p({"clip": c.id, "title": c.title, "quality": c.quality_score, "issues": c.qa.get("issues"),
+                "file": c.qa.get("file"), "measured": c.qa.get("measured"), "timings_s": c.render_info["timings_s"],
+                "total_s": c.render_info["total_s"], "encoder": c.render_info["encoder"],
+                "layouts": c.render_info["layouts"], "pauses_removed_s": c.render_info["pauses_removed_s"],
+                "refine": c.render_info["refine_model"], "path": c.render_path})
+    print(f"PICO_RSS_MB_PROCESSO_E_FILHOS={peak[0] / 2**20:.0f}")
+
+
+def cmd_tick(a) -> None:
+    """Enfileira as tarefas periódicas com chave idempotente por janela (chamar via Agendador do Windows)."""
+    from .trends.periodic import enqueue_periodic
+    with session_scope() as s:
+        _p(enqueue_periodic(s))
 
 
 def cmd_radar(a) -> None:
+    from .trends.discovery import derived_enabled, simple_metrics
+    if not derived_enabled():
+        # sem a emenda de métricas derivadas: só dados da API e cálculos simples (views/hora, views ganhas)
+        with session_scope() as s:
+            now = utcnow()
+            vids = s.scalars(select(Video).where(Video.title != "").order_by(Video.discovered_at.desc()).limit(500)).all()
+            rows = [{"video": v.external_id, "title": v.title[:70], "published_at": v.published_at,
+                     "duration_min": round((v.duration_s or 0) / 60, 1), **simple_metrics(v, now)} for v in vids]
+            rows = [r for r in rows if "views" in r and r["duration_min"] >= a.min_minutes]
+            rows.sort(key=lambda r: -(r.get("avg_views_per_hour") or 0))
+            print("# dados da YouTube Data API (cálculos simples; Trend Score desligado: CORTES_YT_DERIVED_METRICS=0)")
+            _p(rows[:a.limit])
+        return
     with session_scope() as s:
         q = (select(Video).where(Video.last_trend_score.is_not(None))
              .order_by(Video.last_trend_score.desc()).limit(a.limit))
@@ -170,6 +309,24 @@ def cmd_worker(a) -> None:
     r = WorkerRunner({k: HANDLERS[k] for k in kinds}, capabilities=a.caps.split(",") if a.caps else [])
     print(f"worker {r.worker_id} caps={r.capabilities} kinds={kinds}")
     r.run_forever()
+
+
+def cmd_panel(a) -> None:
+    """Painel administrativo (FastAPI + SPA). Só em 127.0.0.1 por padrão: serviços internos não ficam expostos."""
+    import ipaddress
+    import uvicorn
+    from .api import create_app
+    loopback = a.host == "localhost"
+    try:
+        loopback = loopback or ipaddress.ip_address(a.host).is_loopback
+    except ValueError:
+        pass
+    if not loopback:
+        print(f"AVISO: o painel vai escutar em {a.host}, fora do loopback. Ele não tem autenticação nem TLS: "
+              "use só numa rede privada (ex.: Tailscale) e nunca exposto à internet.", file=sys.stderr)
+    init_db()
+    print(f"painel em http://{a.host}:{a.port}/  (Ctrl+C para parar; publicação externa desativada)")
+    uvicorn.run(create_app(extra_hosts=[] if loopback else [a.host]), host=a.host, port=a.port, log_level="warning")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -216,13 +373,40 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--editorial-value", action="store_true")
 
     p = sub.add_parser("discover", help="sources/due gastam cota da YouTube Data API; purge não")
-    p.set_defaults(f=cmd_discover); p.add_argument("action", choices=["sources", "due", "purge"])
+    p.set_defaults(f=cmd_discover); p.add_argument("action", choices=["sources", "due", "auto", "purge"])
+
+    p = sub.add_parser("profile-add", help="perfil de descoberta automática (nicho/palavras-chave)")
+    p.set_defaults(f=cmd_profile_add); p.add_argument("name"); p.add_argument("--niche", default="")
+    p.add_argument("--keywords", required=True, help="separadas por vírgula"); p.add_argument("--negative", default="")
+    p.add_argument("--region", default="BR"); p.add_argument("--language", default="pt")
+    p.add_argument("--categories", default="", help="ids de categoria para o chart mostPopular, ex.: 22,24")
+    p.add_argument("--searches-per-run", type=int, default=3); p.add_argument("--max-monitored", type=int, default=40)
+    sub.add_parser("profile-list").set_defaults(f=cmd_profile_list)
+    p = sub.add_parser("topics", help="assuntos/personalidades em ascensão"); p.set_defaults(f=cmd_topics)
+    p.add_argument("--limit", type=int, default=25); p.add_argument("--refresh", action="store_true")
+    p = sub.add_parser("ingest", help="entrada de arquivo AUTORIZADO (passa pela trava de direitos)")
+    p.set_defaults(f=cmd_ingest); p.add_argument("path"); p.add_argument("--source-id", type=int, required=True)
+    p.add_argument("--video", default="", help="id externo ao qual a licença se aplica"); p.add_argument("--title", default="")
+    p.add_argument("--language", default=""); p.add_argument("--in-place", action="store_true")
+    p = sub.add_parser("transcribe", help="transcrição local (CPU) com cache"); p.set_defaults(f=cmd_transcribe)
+    p.add_argument("media_id", type=int); p.add_argument("--model", default="small")
+    p = sub.add_parser("analyze", help="seleção de cortes por IA (gasta chamadas do provedor de IA)")
+    p.set_defaults(f=cmd_analyze); p.add_argument("media_id", type=int)
+    p.add_argument("--min-s", type=float, default=20); p.add_argument("--max-s", type=float, default=75)
+    p = sub.add_parser("render", help="produz os cortes selecionados (vertical, legendas, NVENC, QA)")
+    p.set_defaults(f=cmd_render); p.add_argument("--media", type=int); p.add_argument("--clip-ids", default="")
+    p.add_argument("--refine", default="medium"); p.add_argument("--no-refine", action="store_true")
+    p.add_argument("--keep-pauses", action="store_true"); p.add_argument("--layout", default="auto", choices=["auto", "split"])
+    sub.add_parser("tick", help="enfileira tarefas periódicas (descoberta, snapshots, expurgo)").set_defaults(f=cmd_tick)
 
     p = sub.add_parser("radar"); p.set_defaults(f=cmd_radar); p.add_argument("--limit", type=int, default=20)
+    p.add_argument("--min-minutes", type=float, default=8.0, help="filtra por duração (metadado; vídeos longos rendem cortes)")
     p = sub.add_parser("jobs"); p.set_defaults(f=cmd_jobs)
     p.add_argument("--status", default=""); p.add_argument("--limit", type=int, default=30)
     p = sub.add_parser("worker"); p.set_defaults(f=cmd_worker)
     p.add_argument("--caps", default=""); p.add_argument("--kinds", default="")
+    p = sub.add_parser("panel", help="painel web local (padrão 127.0.0.1:8765; não publica nada)")
+    p.set_defaults(f=cmd_panel); p.add_argument("--host", default="127.0.0.1"); p.add_argument("--port", type=int, default=8765)
 
     a = ap.parse_args(argv)
     a.f(a)

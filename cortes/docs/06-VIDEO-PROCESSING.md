@@ -1,7 +1,16 @@
 # 06 — Processamento de vídeo
 
-**Estado:** desenho (Fase 4). Verificado: ffmpeg 7.1 com NVENC H.264/HEVC, libass, loudnorm, afftdn, scdet,
-silencedetect, blackdetect funcionando nesta máquina.
+**Estado (2026-12-24, sessão 2):** implementado em `cortes/edit/` (ADR-018) e rodado em vídeo licenciado real.
+- Visão: YuNet a 8 fps em 640 px; troca de plano por histograma **ou** diferença de pixels (corrigido após erro
+  real em estúdio de fundo verde); faixas por IoU; falante ativo pelo movimento da boca.
+- Câmera: single (segue o rosto; zoom até 1,25 em plano aberto), split (só com alternância rápida real), fit
+  (sem rosto ou rostos pequenos e distantes: quadro inteiro sobre fundo desfocado). Zona morta + suavização de
+  **fase zero** (sem atraso, possível porque é offline) + trava que mantém o rosto inteiro no recorte.
+- Pausas > 0,45 s viram 0,20 s; loudnorm 2 passos; legendas ASS por palavra; render ffmpeg → OpenCV → NVENC.
+- **ffmpeg fixado em 7.1** (`imageio-ffmpeg==0.6.0`): o 9.0.2 exige driver NVIDIA ≥ 610 para NVENC e esta máquina
+  tem 560.94. O motivo de qualquer queda para libx264 fica em `render_info.encoder_fallback_reason`.
+- QA: alerta de revisão humana para trecho ≥ 3 s sem rosto (possível material de terceiros embutido).
+O que segue é o desenho original, mantido como referência.
 
 ## Pipeline por corte
 1. **Proxy de análise:** 640 px de largura, 10 fps, só o trecho ± margem (barato em disco e CPU).

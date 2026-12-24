@@ -20,3 +20,9 @@ def s(db):
     sess = db()
     yield sess
     sess.close()
+
+
+@pytest.fixture(autouse=True)
+def _derived_on(monkeypatch):
+    """A lógica do Trend Score é testada com dados FALSOS; o modo padrão (desligado) tem teste próprio."""
+    monkeypatch.setenv("CORTES_YT_DERIVED_METRICS", "1")

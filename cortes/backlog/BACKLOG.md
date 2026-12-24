@@ -41,82 +41,139 @@ Dep.: FND-03. Critérios: `alembic upgrade head` cria o mesmo esquema em SQLite 
 Dep.: DISC-03. Critérios: agregados sem id de vídeo de terceiros; teste prova que nada por vídeo sobrevive ao TTL.
 
 ### FND-10 Gestão de disco: pasta de dados fora do C:, limpeza de temporários, cota de disco — `partial` · P0
-Feito: `cortes/storage.py` (require_free_space, job_tmp_dir, cleanup_tmp) + `tests/test_storage.py`. Falta: chamar nas tarefas de mídia (TRX-01) e agendar a limpeza.
+Feito: `cortes/storage.py` + teste; `CORTES_DATA_DIR=E:/cortes-data`; a ingestão checa espaço livre antes de copiar e
+aceita referência no lugar (`--in-place`); `add_missing_columns` (migração aditiva) no `init_db`. Falta: agendar a
+limpeza de temporários e uma cota de disco por tipo (renders antigos). Alternativas de armazenamento: docs/10.
 Critérios: recusa iniciar tarefa de mídia se o espaço livre < limite; limpeza de temporários > N h; teste com pasta temporária.
 Riscos: disco atual 99% cheio.
 
 ---------------------------------------------------------------------------------------------------
-## Épico DISC — Descoberta (Fase 2)
+## Épico DISC — Descoberta e radar autônomo (Fase 2)
 
-### DISC-01 Cliente YouTube Data API com cota — `partial` · P0
-Critérios: channels/playlistItems/videos/search com reserva de cota antes da chamada; erros classificados.
-Feito: código + teste com transporte simulado. Falta: rodar contra a API real (DISC-06).
+Requisito de 2026-12-24 (radar autônomo): o painel deve mostrar oportunidades sem pesquisa manual. Descoberta é
+independente da autorização (ADR-012). Quase tudo que "pontua" depende da emenda de métricas derivadas (ADR-011).
 
-### DISC-02 Snapshots + Trend Score trend-v1 — `partial` · P0
-Critérios: score não usa views absolutas; componentes gravados; confiança; saturação. Feito: `tests/test_trends.py`. Falta: validação com dados reais.
+### DISC-01 Cliente YouTube Data API com cota — `done` · P0
+channels, playlistItems, videos, search (vídeos), mostPopular, `videos:batchGetStats`, channelSections; reserva antes
+da chamada; erros classificados. **Testado contra a API real** em 2026-12-24 (mostPopular BR, search, videos,
+channels, batchGetStats). Testes com transporte simulado e regressão do autobloqueio do SQLite.
+
+### DISC-02 Snapshots + Trend Score trend-v2 — `done` · P0
+Linha de base por formato (Short ≤ 180 s × longo), do radar ou do histórico do canal; componentes e confiança gravados;
+saturação por assuntos parecidos. Calibração com dados reais: ANL-04.
 
 ### DISC-03 Intervalos adaptativos e TTL de 30 dias — `done` · P0
-Testes: `test_scheduler_adapts`, `test_purge_respects_owned_sources`.
+Expurgo também limpa TopicSnapshot e perfis de canal com mais de 30 dias.
 
-### DISC-04 Descoberta de canais novos por nicho/palavra-chave — `todo` · P1
-Dep.: DISC-06. Critérios: orçamento diário de buscas; canais encontrados entram como `discovered_via=search`, não monitorados até revisão.
+### DISC-04 Descoberta de canais novos por perfil de nicho — `done` · P1
+`profile-add`, buscas em rodízio com orçamento por execução, vídeos em alta por categoria, perfil de canal em lote
+(50 por unidade). Real: 3 buscas + 2 mostPopular → 224 vídeos e 208 canais perfilados (12 + 6 unidades).
 
-### DISC-05 Relevância de nicho, potencial de reaproveitamento e saturação — `todo` · P1
-Critérios: classificador (embeddings locais ou LLM barato) com saída 0–1 e justificativa; saturação por contagem de vídeos semelhantes recentes.
+### DISC-05 Relevância de nicho, potencial de reaproveitamento e saturação — `done` · P1
+`trends/signals.py` (determinístico, sem IA: termos do perfil, termos negativos, duração, categoria, sinais de
+conversa no título, proporção de vídeos longos do canal). Saturação = canais diferentes falando do mesmo assunto.
 
-### DISC-06 Teste real da descoberta — `blocked` · P0
-Bloqueio: **falta `CORTES_YOUTUBE_API_KEY`**. Critérios: 1 fonte real, 2 ciclos de snapshot com 1 h de intervalo, cota contabilizada = cota no console do Google.
+### DISC-06 Teste real da descoberta — `partial` · P0
+Feito: 1º ciclo real (acima). Falta: 2º ciclo de snapshots ~1 h depois (`discover due`) para medir crescimento real, e
+conferir a cota contabilizada com o Cloud Console.
 
-### DISC-07 Confirmar baldes de cota de 2026 e `videos.batchGetStats` — `blocked` · P1
-Dep.: chave. Critérios: chamada real ao `batchGetStats`; se existir, usar para snapshots e mover `search.list` para o balde próprio.
+### DISC-07 Confirmar baldes de cota de 2026 e `videos.batchGetStats` — `partial` · P1
+`batchGetStats` confirmado (aceita `part=snippet,statistics,contentDetails`). Falta o usuário conferir no Cloud
+Console os limites dos baldes `search` e `stats` (o código usa 100 e 10 000).
 
-### DISC-08 Agendamento recorrente (descoberta a cada N min) — `todo` · P1
-Critérios: tarefas periódicas idempotentes por janela (`discover.due:<janela>`), via Agendador do Windows ou serviço na VPS.
+### DISC-08 Agendamento recorrente — `partial` · P1
+`trends/periodic.py` + `cli tick`: chaves idempotentes por janela (due 15 min, sources 60, auto 360, purge 1440).
+Falta: registrar no Agendador do Windows ou na VPS (decisão de operação; não registrado sem autorização).
+
+### DISC-09 Assuntos e personalidades em ascensão — `done` (código) · P1
+`trends/topics.py`: termos de títulos recentes, exige ≥ 2 canais, momentum, crescimento, saturação, marca "cedo"
+(antes da saturação). Só roda com derivadas ligadas. Personalidades: entram como termos (nomes próprios); NER
+dedicado fica para DISC-13.
+
+### DISC-10 Aprendizado por fonte e frequência adaptativa — `done` · P1
+`trends/sources.py`: qualidade EMA vinda dos Trend Scores e da revisão humana no painel; intervalo de checagem por
+qualidade; `discover sources` só checa fontes vencidas. Testes em `test_autodiscover.py` e `test_api.py`.
+
+### DISC-11 Promoção, rebaixamento e expansão automática da lista monitorada — `done` · P1
+Promove candidatos (nota ≥ 45, teto do perfil); rebaixa promovidas fracas (≥ 5 amostras, qualidade < 25), nunca as
+manuais; expande pelos canais em destaque das melhores (channelSections). Exige derivadas ligadas.
+
+### DISC-12 Canais pequenos viralizando — `done` · P1
+`small_channel_viral` (< 50 mil inscritos e ≥ 3× a linha de base) nas métricas e bônus na nota do candidato.
+
+### DISC-13 Emenda de métricas derivadas do YouTube — `blocked` · P0 (para o radar autônomo completo)
+Bloqueio: decisão e pedido do usuário (formulário de auditoria, caso "Analytics & Reporting"). Afeta DISC-02, 09,
+10, 11, 12 em produção. Até lá: `CORTES_YT_DERIVED_METRICS=0`, radar com dados brutos.
+
+### DISC-14 NER de personalidades e agrupamento semântico de assuntos — `todo` · P2
+Hoje assuntos são termos; juntar variações ("Milei", "Javier Milei") com embeddings locais ou IA barata.
 
 ---------------------------------------------------------------------------------------------------
 ## Épico TRX — Transcrição (Fase 3)
-- **TRX-01** Ingestão de mídia autorizada (arquivo/link do licenciante; `can_process` obrigatório; SHA-256; ffprobe) — `todo` P0. Dep.: FND-06, FND-10.
-- **TRX-02** Transcrição em 2 passos (small no vídeo, medium nos candidatos), cache por hash — `todo` P0. Teste com `storage/narrado/*/original.wav`.
-- **TRX-03** GPU: instalar cuBLAS/cuDNN no ambiente do worker e medir RTF — `blocked` P1 (decisão do usuário + disco).
-- **TRX-04** Alinhamento por palavra (WhisperX PT) com medição de erro de timestamp — `todo` P1.
-- **TRX-05** Diarização pyannote community-1 (token HF, atribuição) — `todo` P1.
-- **TRX-06** Pausas, silêncios, risadas — `todo` P2. **TRX-07** Mudança de assunto por embeddings — `todo` P2.
+- **TRX-01** Ingestão de mídia autorizada — `done` P0. `media/ingest.py`: `can_process` obrigatório (recusa
+  auditada), SHA-256 idempotente, probe, checagem de disco, cópia ou referência no lugar. CLI `ingest`. Real: mídia #1.
+- **TRX-02** Transcrição em 2 passos com cache — `done` P0. `small` no vídeo inteiro (cache por mídia+modelo, parcial
+  a cada 60 s, retomada); `medium` só na janela do corte antes do render. Real: 795 s em 470 s (RTF 0,59), pico 1,1 GB.
+- **TRX-03** GPU para Whisper — `blocked` P1. Precisa de autorização para instalar cuBLAS/cuDNN e de espaço; a 1070
+  ainda não está instalada. A config já aceita `CORTES_WHISPER_DEVICE=cuda`.
+- **TRX-04** Timestamps por palavra — `done` P1 (faster-whisper `word_timestamps`). Medir erro contra referência
+  manual e avaliar WhisperX PT: `todo` P2.
+- **TRX-05** Diarização — `partial` P1. Hoje: falante ativo pela boca no vídeo (EDT-03) e participantes pelo mapa da IA.
+  pyannote community-1 precisa de token do Hugging Face (usuário) e de PyTorch (~2 GB, autorização).
+- **TRX-06** Pausas e silêncios — `done` P2 (unidades fecham em pausa ≥ 0,85 s; EDL remove pausas > 0,45 s). Risadas: `todo`.
+- **TRX-07** Mudança de assunto — `done` P2 (TextTiling léxico, `analysis/segment.py`). Embeddings: `todo` P2.
 
 ## Épico SEL — Seleção de cortes (Fase 3)
-- **SEL-01** Camada de provedores LLM (Claude/Gemini/OpenAI/local), orçamento, cache, contagem de tokens — `todo` P0.
-- **SEL-02** Segmentação em frases e janelas candidatas sem cortar fala — `todo` P0.
-- **SEL-03** Mapa do vídeo + propostas com saída validada (pydantic) — `todo` P0.
-- **SEL-04** Viral Score viral-v1 com componentes gravados — `todo` P0.
-- **SEL-05** 2ª avaliação independente — `todo` P1.
-- **SEL-06** Defesa contra injeção de prompt vinda da transcrição (teste com transcrição maliciosa) — `todo` P0.
+- **SEL-01** Camada de provedores de IA — `done` P0. Gemini (REST, JSON schema), Anthropic, OpenAI-compatível e
+  Ollama; cadeia reserva, cache, orçamento, custo estimado, registro em `llm_calls`. Real: Gemini. Anthropic, OpenAI e
+  Ollama só com testes de contrato (sem chave/servidor). Chave própria: ADR-015.
+- **SEL-02** Unidades de frase e janelas sem cortar fala — `done` P0.
+- **SEL-03** Mapa do vídeo + propostas validadas — `done` P0 (pydantic; teste garante campos `title` no schema).
+- **SEL-04** Viral Score viral-v1 — `done` P0 (rubrica + ajuste determinístico, componentes gravados).
+- **SEL-05** 2ª avaliação independente com veto — `done` P1.
+- **SEL-06** Defesa contra injeção de prompt — `done` P0 (delimitadores, preâmbulo de segurança, flag no mapa,
+  teste com transcrição maliciosa).
+- **SEL-07** Contexto para quem nunca viu o original — `done` P1 (`context_note`, hook, critério "autossuficiente" na
+  rubrica e na avaliação). Medir com espectadores reais: ANL.
+- **SEL-08** Calibração da rubrica e dos limiares — `todo` P1 (precisa de publicações; ANL-04).
 
 ## Épico EDT — Produção (Fase 4)
-- **EDT-01** Proxy de análise + detecção de cenas — `todo` P0.
-- **EDT-02** Rosto + rastreamento + câmera virtual suavizada — `todo` P0.
-- **EDT-03** Falante ativo e layouts (1, 2, grupo) — `todo` P1.
-- **EDT-04** Áudio: denoise leve, loudnorm −14 LUFS, silêncios entre frases — `todo` P1.
-- **EDT-05** Motor de legendas ASS com presets por canal e áreas seguras — `todo` P0.
-- **EDT-06** Render 1080×1920 (NVENC/libx264) — `todo` P0.
-- **QA-01** Quality Score (frames pretos, áudio, legenda fora da área, rosto cortado, corte abrupto) — `todo` P0.
-- **DUP-01** Deduplicação (SHA-256, pHash de keyframes, embeddings de transcrição, sobreposição de timestamps) — `todo` P1.
+- **EDT-01** Análise de vídeo + troca de plano — `done` P0 (histograma + diferença de pixels, calibrado em vídeo real).
+- **EDT-02** Rosto + rastreamento + câmera suavizada — `done` P0.
+- **EDT-03** Falante ativo e layouts single/split/fit — `done` P1 (heurística de boca; diarização de áudio: TRX-05).
+- **EDT-04** Áudio: loudnorm 2 passos −14 LUFS, pausas removidas — `done` P1. Denoise: `todo` P2.
+- **EDT-05** Legendas ASS por palavra, destaque, área segura, hook e crédito — `done` P0. Presets por canal: `todo` P1.
+- **EDT-06** Render 1080×1920 NVENC (libx264 reserva) — `done` P0.
+- **EDT-07** B-roll, emojis, zoom de ênfase — `todo` P2 (R4: ganho incerto; avaliar com dados).
+- **QA-01** Quality Score — `done` P0 (loudness, pico, frames pretos, silêncios, duração, cobertura de rosto, legendas
+  na área segura, começo/fim de frase).
+- **DUP-01** Deduplicação — `partial` P1. Feito: sobreposição de tempo e similaridade de texto entre cortes do mesmo
+  vídeo; SHA-256 de mídia. Falta: pHash e duplicados entre vídeos diferentes.
 
 ## Épico PUB — Operação (Fase 5)
 - **PUB-01** Tabela `publications` + adaptador Upload-Post (porta de `auto/postagem.py`, sem editá-lo) — `todo` P0.
-- **PUB-02** Checagem de direitos no envio + limites por canal/rede — `todo` P0.
-- **PUB-03** Títulos/descrições/hashtags/crédito — `todo` P1.
+- **PUB-02** Checagem de direitos no envio + limites por canal/rede — `todo` P0 (a trava existe; falta o envio).
+- **PUB-03** Títulos/descrições/hashtags/crédito — `partial` P1 (título, hook e alternativas já gerados).
 - **PUB-04** Alertas e pausa automática em strike — `todo` P1.
-- **CPY-04** Job de revogação (retirar do ar cortes de licença revogada) — `todo` P1.
-- **UI-01** API FastAPI (rede privada) — `todo` P0. **UI-02** Painel Next.js: radar, fontes, aprovação com preview e ajuste de timestamps/legendas, calendário, filas, logs — `todo` P0.
+- **CPY-04** Job de revogação — `todo` P1.
+- **UI-01** API FastAPI local — `done` P0 (`cortes/api/app.py`, 13 testes, ADR-013).
+- **UI-02** Painel — `partial` P0. Feito: visão geral (contagens, cota, IA, recursos, workers), radar com gráfico de
+  crescimento, fontes, assuntos, cortes com preview, notas, justificativa, QA e aprovar/rejeitar, tarefas. Falta:
+  ajuste de timestamps e legendas, cadastrar licença e promover fonte pelo painel, calendário, login (antes de
+  qualquer acesso fora do 127.0.0.1).
 
 ## Épico ANL — Otimização (Fase 6)
 - **ANL-01** Coleta de métricas (YouTube Analytics, Upload-Post, IG Insights) — `todo` P0 (precisa de OAuth dos canais).
 - **ANL-02** Relatórios de correlação com intervalo de confiança — `todo` P1.
 - **ANL-03** Experimentos A/B controlados — `todo` P1.
 - **ANL-04** Calibração do Viral/Trend Score — `todo` P1 (precisa de ≥ ~50 publicações por canal).
-- **COST-01** Orçamento diário/mensal por canal e estimativa por vídeo — `todo` P1.
+- **COST-01** Orçamento diário/mensal por canal e estimativa por vídeo — `partial` P1 (orçamento diário de IA e custo
+  estimado por chamada já existem).
 
 ## Épico SEC / INF — transversais
-- **SEC-01..07** ver docs/12 — `todo`.
+- **SEC-01..07** ver docs/12 — `todo`. Feito nesta fase: conteúdo externo como não confiável (SEL-06), segredos só em
+  `.env` ignorado pelo git, painel só local com CSRF/CSP/Host.
 - **INF-01** Docker Compose da VPS (postgres, api, worker-vps) — `todo` P1.
 - **INF-02** Protocolo HTTP para workers remotos (mesma semântica de lease) — `todo` P1. Incluir: lease calculado com o relógio do servidor/banco (`func.now()`), não do worker, para tolerar diferença de relógio entre máquinas (achado da revisão de 2026-12-24).
 - **INF-03** Conferir PyTorch/CUDA compatível com sm_61 antes de instalar pyannote/WhisperX — `todo` P1.
+- **INF-04** Armazenamento: mover mídia e renders para disco com espaço — `blocked` P1 (decisão do usuário; docs/10).

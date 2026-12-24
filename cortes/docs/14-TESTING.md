@@ -21,3 +21,13 @@ Total em 2026-12-24: **44 testes passando**, incluindo uma regressão para cada 
 - Testes audiovisuais (Fase 3+) só com mídia própria do usuário (ex.: gravações em `storage/narrado/`) ou gerada
   sinteticamente (`ffmpeg -f lavfi testsrc2/sine`).
 - Issue só fecha com os critérios de aceitação cumpridos e o teste correspondente passando.
+
+## Atualização 2026-12-24 (sessão 2): 101 testes
+| Arquivo | O que prova |
+|---|---|
+| `test_autodiscover.py` | radar autônomo com dublê da API: buscas em rodízio, perfil de canal, histórico pela tração real, Trend Score com linha de base do canal, saturação, promoção, modo conforme (derivadas desligadas), assuntos exigem 2 canais, tick periódico idempotente, aprendizado/rebaixamento/canal pequeno viralizando, **regressão do autobloqueio do SQLite com cliente real + MockTransport** |
+| `test_phase3.py` | unidades de frase, fronteira de assunto, sinais, `untrusted`, roteador (cache, orçamento em chamadas e em US$ com preço conservador, reparo em cache, queda para o próximo modelo), seleção com transcrição maliciosa, contexto do mapa embrulhado como não confiável, veto e corte sem veredito, ajuste do avaliador não entra em trecho de terceiros, **licença rechecada em analisar e renderizar** |
+| `test_edit.py` | EDL na grade de quadros, legendas na área segura, câmera (turnos, split, rosto dentro do recorte em virada brusca), troca de plano com fundo igual, layout fit para qualquer proporção, render sintético ponta a ponta com áudio e QA (incluindo o alerta de trecho sem rosto), detecção de NVENC pelo stderr |
+| `test_api.py` | painel: visão geral, radar nos dois modos, snapshots, fontes, aprovar/rejeitar com auditoria, aprendizado da fonte uma vez por transição, CSRF, Host desconhecido, path traversal, Range |
+Material audiovisual dos testes: só sintético (lavfi do ffmpeg). O teste com vídeo real usa o arquivo CC BY da TV Brasil
+registrado com licença e evidência (PROGRESS), fora da suíte automática.

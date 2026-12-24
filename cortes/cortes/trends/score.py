@@ -1,4 +1,4 @@
-"""Trend Score (versão trend-v1): previsão EXPERIMENTAL de oportunidade, 0-100.
+"""Trend Score (versão trend-v2): previsão EXPERIMENTAL de oportunidade, 0-100.
 
 Não usa views absolutas como critério. Cada componente vai de 0 a 1 e fica gravado (components) para
 auditoria e calibração posterior com resultados reais (docs/03-TREND-DISCOVERY.md, docs/09-ANALYTICS.md).
@@ -8,6 +8,11 @@ do peso total foi efetivamente medido.
 Hipóteses a calibrar (não são fatos):
 - crescimento de views ~ idade^alpha (alpha=0.5) para comparar vídeos de idades diferentes do mesmo canal;
 - janela de oportunidade decai com tau=48h.
+
+trend-v2 (2026-12-24, após revisão): linha de base do canal separada por formato (Short x longo) e obtida do
+histórico recente do canal mesmo para vídeos achados por busca; saturação, relevância de nicho e potencial de
+reaproveitamento passaram a ser calculados (trends/signals.py, trends/topics.py); peso da velocidade absoluta
+reduzido (favorecia canais grandes) e o do desempenho relativo ao canal aumentado.
 """
 from __future__ import annotations
 
@@ -17,7 +22,8 @@ from datetime import datetime
 from statistics import median
 from typing import Sequence
 
-VERSION = "trend-v1"
+VERSION = "trend-v2"
+SHORT_MAX_S = 180.0  # Shorts podem ter até 3 min (2024-10); acima disso é vídeo longo
 
 
 @dataclass(frozen=True)
@@ -36,8 +42,8 @@ class TrendParams:
     alpha: float = 0.5
     saturation_weight: float = 0.6   # quanto a saturação derruba a nota (multiplicativo)
     weights: dict[str, float] = field(default_factory=lambda: {
-        "velocity": 0.18, "growth": 0.12, "acceleration": 0.10, "engagement": 0.10, "freshness": 0.12,
-        "outperformance": 0.20, "niche_relevance": 0.10, "reuse_potential": 0.08,
+        "velocity": 0.12, "growth": 0.12, "acceleration": 0.10, "engagement": 0.08, "freshness": 0.12,
+        "outperformance": 0.24, "niche_relevance": 0.12, "reuse_potential": 0.10,
     })
 
 
@@ -80,6 +86,12 @@ def channel_baseline(samples: Sequence[tuple[int, float]], alpha: float = 0.5) -
     """Mediana do alcance normalizado dos vídeos recentes do canal. samples = [(views, idade_h)]."""
     vals = [normalized_reach(v, a, alpha) for v, a in samples if a > 0 and v is not None]
     return median(vals) if len(vals) >= 3 else None
+
+
+def video_format(duration_s: float | None) -> str:
+    if duration_s is None:
+        return "unknown"
+    return "short" if duration_s <= SHORT_MAX_S else "long"
 
 
 def velocities(snaps: Sequence[Snap]) -> list[tuple[datetime, float]]:

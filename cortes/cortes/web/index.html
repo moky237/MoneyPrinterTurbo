@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Cortes — painel</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true">✂</span>
+      <div>
+        <h1>Cortes</h1>
+        <p class="sub">Painel de descoberta e revisão</p>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <label class="actor">Revisor
+        <input id="actor" type="text" maxlength="100" autocomplete="off" spellcheck="false">
+      </label>
+      <span id="refresh-state" class="muted small" aria-live="polite"></span>
+    </div>
+  </header>
+
+  <div class="banner" role="status">
+    <strong>Publicação externa desativada nesta fase.</strong>
+    Aprovar um corte só registra a decisão de revisão; nada é enviado a nenhuma rede.
+  </div>
+
+  <nav class="tabs" role="tablist" aria-label="Seções do painel">
+    <a role="tab" href="#visao" data-tab="visao">Visão geral</a>
+    <a role="tab" href="#radar" data-tab="radar">Radar</a>
+    <a role="tab" href="#fontes" data-tab="fontes">Fontes</a>
+    <a role="tab" href="#assuntos" data-tab="assuntos">Assuntos</a>
+    <a role="tab" href="#cortes" data-tab="cortes">Cortes</a>
+    <a role="tab" href="#tarefas" data-tab="tarefas">Tarefas</a>
+  </nav>
+
+  <main id="main">
+    <section id="tab-visao" class="tab" role="tabpanel" hidden></section>
+    <section id="tab-radar" class="tab" role="tabpanel" hidden></section>
+    <section id="tab-fontes" class="tab" role="tabpanel" hidden></section>
+    <section id="tab-assuntos" class="tab" role="tabpanel" hidden></section>
+    <section id="tab-cortes" class="tab" role="tabpanel" hidden></section>
+    <section id="tab-tarefas" class="tab" role="tabpanel" hidden></section>
+  </main>
+
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+  <div id="tooltip" class="tooltip" role="tooltip" hidden></div>
+  <noscript><p class="note">Este painel precisa de JavaScript.</p></noscript>
+</body>
+</html>

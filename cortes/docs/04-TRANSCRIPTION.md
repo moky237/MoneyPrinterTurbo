@@ -1,6 +1,13 @@
 # 04 — Transcrição
 
-**Estado:** viabilidade medida; módulo `cortes/transcribe` ainda não implementado (Fase 3, issues TRX-*).
+**Estado (2026-12-24, sessão 2):** implementado em `cortes/transcribe/whisper.py` (TRX-01, 02, 04 `done`).
+- 1º passo: `small` int8 na CPU no vídeo inteiro, cache por mídia+modelo, parcial gravado a cada 60 s (escrita
+  atômica), retomada do ponto onde parou. Real: 795 s de áudio em 470 s (RTF 0,59), pico de 1,1 GB, 2 099 palavras.
+- 2º passo: `medium` só na janela de cada corte (±0,4 s) antes do render, com cache em `transcripts/windows/`.
+  Real: ~115–155 s por janela de ~60–75 s (RTF ~1,6–2,1 na CPU, disputando com o render).
+- Áudio decodificado pelo ffmpeg direto para numpy (ADR-014); modelos locais, `local_files_only`.
+- GPU: preparado (`CORTES_WHISPER_DEVICE=cuda`), bloqueado por cuBLAS/cuDNN (TRX-03).
+- Diarização por áudio ainda não (TRX-05); o falante ativo vem do vídeo (doc 06).
 
 ## Medições reais (2026-12-24, esta máquina, áudio próprio do usuário, 65 s, pt-BR)
 | Configuração | Carga | Transcrição | RTF | Palavras | Observação |

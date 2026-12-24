@@ -9,6 +9,89 @@ cd c:/MoneyPrinterTurbo/cortes
 .venv/Scripts/python.exe -m cortes.cli --help
 ```
 Ambiente próprio em `cortes/.venv` (não usar o `.venv` da raiz, que é dos pipelines em produção).
+Dependências fixadas em `requirements.txt` (atenção: `imageio-ffmpeg==0.6.0`, ver ADR-018/doc 06). Chaves em
+`cortes/.env` (fora do git): `CORTES_YOUTUBE_API_KEY`, `CORTES_GEMINI_API_KEY`, `CORTES_DATA_DIR=E:/cortes-data`.
+Painel: `.venv/Scripts/python.exe -m cortes.cli panel` → http://127.0.0.1:8765 (só local).
+Demo: `ingest` → `transcribe` → `analyze` → `render` (ver "Demo ponta a ponta" abaixo).
+
+## 2026-12-24 — Sessão 2 (Fase 2 concluída no código, Fases 3 e 4, painel, radar autônomo)
+
+### Feito
+- **Commit `3b8e730`** na branch `feat/cortes-platform` (fundação + núcleo da Fase 2). Sem push nem merge.
+  **Achado:** o `.gitignore` da raiz ignora `test_*.py` e esse commit saiu **sem os arquivos de teste** (só o
+  `conftest.py`). Corrigido com exceção em `cortes/.gitignore`; os testes entram no commit desta sessão.
+- **YouTube API real** (chave do usuário): mostPopular, search, videos, channels, `videos:batchGetStats`
+  (confirmado; aceita `part=snippet,statistics,contentDetails`). 1º ciclo `discover auto`: 224 vídeos, 208 canais
+  perfilados, 12 unidades do balde geral + 6 de busca. 2º ciclo (`discover due`, ~1,2 h depois): 28 vídeos com
+  2 snapshots, 1 unidade do balde `stats` (ex.: entrevista de 141 min ganhou 93 152 views em 1,21 h).
+- **Conformidade:** a pesquisa R5 achou a proibição de métricas derivadas (Developer Policies III.E.4.h) →
+  trava `CORTES_YT_DERIVED_METRICS=0` por padrão (ADR-011). Radar autônomo completo depende da emenda (DISC-13).
+- **Radar autônomo** (mensagem 3 do usuário, ADR-012): perfis de descoberta, buscas em rodízio, em alta por
+  categoria, perfil de canal, linha de base pelo histórico do canal, Trend Score trend-v2, assuntos em ascensão
+  com saturação, promoção/rebaixamento automáticos, expansão por canais em destaque, frequência adaptativa por
+  qualidade aprendida, canais pequenos viralizando, aprendizado pela revisão humana no painel. Descoberta nunca
+  autoriza: `can_process` na ingestão e em **cada** etapa de produção.
+- **Direitos:** revisão oficial × licença × projeto com fontes (R5, doc 13); etiquetas `[oficial|licenca|projeto:regra]`
+  nos motivos; políticas do projeto configuráveis por canal; consentimento movido para a publicação (ADR-016).
+- **Fase 3:** ingestão autorizada; transcrição em 2 passos com cache; unidades de frase; TextTiling; camada de IA
+  (Gemini real; Anthropic/OpenAI/Ollama por contrato) com cadeias reserva, cache, orçamento; mapa → propostas →
+  ajuste determinístico → dedup → avaliador independente com veto (ADR-017); defesa contra injeção.
+- **Fase 4:** visão (YuNet), troca de plano, falante ativo, câmera single/split/fit com suavização de fase zero e
+  rosto sempre dentro do recorte, remoção de pausas, loudnorm 2 passos, legendas ASS por palavra, render NVENC, QA
+  com alerta de possível material de terceiros (trecho sem ninguém em cena).
+- **Painel** (subagente; revisado): FastAPI + JS puro, só 127.0.0.1, CSRF/CSP/Host, radar com gráfico de
+  crescimento, fontes, assuntos, cortes com preview/notas/justificativa/QA, aprovar/rejeitar, tarefas, recursos.
+- **Revisão independente** (subagente sem o meu raciocínio): 13 achados, **todos corrigidos com teste**. Os mais
+  graves: licença só era checada na ingestão (revogada depois, transcrever/analisar/renderizar seguiam e o texto ia
+  para a IA externa); contexto do mapa entrava na IA sem a marcação de não confiável; cortes 17+ escapavam do veto
+  do avaliador; nota 0 do avaliador era "completada" como selecionada; orçamento em US$ ignorava modelos sem preço;
+  layout fit quebrava com fonte vertical; render podia dessincronizar com fonte VFR.
+- **Testes: 101 passed** (19 s) (`pytest -q -W error::DeprecationWarning`).
+
+### Demo ponta a ponta (real, medida nesta máquina: i5-7500, GTX 1050 Ti, 12 GB)
+Arquivo: entrevista "Curta em Cena — Dileia Frate" (TV Brasil/EBC, **CC BY 3.0**, Wikimedia Commons), 13 min 15 s,
+1080p, 293 MB, licença #1 com evidência (só teste interno: há trechos de terceiros embutidos e não há
+consentimento das pessoas → a publicação seria bloqueada mesmo se estivesse ligada).
+| Etapa | Resultado real |
+|---|---|
+| Ingestão | SHA-256, `can_process` ok, referência no lugar (sem cópia) |
+| Transcrição (small int8, CPU) | 795 s de áudio em 470 s (RTF 0,59), pico 1,1 GB, 2 099 palavras → 102 unidades, 7 assuntos |
+| IA (gemini-3.7-flash + avaliador gemini-3.1-flash-lite) | 3 chamadas, 19,3 s, 11 509 + 2 984 tokens, estimativa US$ 0,0101 (real US$ 0, nível gratuito); 5 propostas, 1 descartada pelo código (143 s), 4 selecionadas, 1 vetada pelo avaliador (nota 40) |
+| Render por corte (NVENC, refino medium sem cache) | 163–183 s no total: refino 79–92 s, visão 13–17 s, áudio 6–8 s, render 51–75 s, QA 8–12 s |
+| Saída | 4 cortes 1080×1920, 55–70 s, pausas removidas 2,1–2,6 s, −14,0 a −14,1 LUFS, pico −1,0 a −1,4 dBTP, 65–98 MB cada (~10 Mb/s) |
+| Memória | pico do processo + filhos 2,5 GB |
+| Disco | `E:/cortes-data` 605 MB no total (vídeo fonte referenciado, não copiado) |
+Cortes (Viral final / avaliador): #8 "O que todo conteúdo infantil deveria ter, segundo diretora" 80,2/85;
+#9 "O mar como metáfora para a primeira menstruação" 76,0/85; #10 "Misturar animação e documentário para crianças
+dá certo?" 75,4/85; #11 "Como adaptar um livro infantil para o cinema em 3 minutos" 68,5/77,5.
+**QA final** (render com o código final; refino já em cache, total 87–128 s por corte, pico 1,65 GB):
+#8 100; #9 84 (começa com palavra que depende de contexto anterior e não termina em fim de frase: o avaliador
+deu 85, o QA discorda; vale revisão humana); #10 92 (começo dependente de contexto); #11 95 com **alerta de
+8,5 s sem ninguém em cena** (a animação do filme comentado: material de terceiros). Arquivos em
+`E:/cortes-data/renders/media-1/` e no painel (aba Cortes).
+**Problemas encontrados olhando os quadros e corrigidos:** (1) troca de plano não detectada em estúdio de fundo
+verde → câmera parada no meio do cenário num plano aberto; (2) câmera atrasada em virada de cabeça; (3) NVENC caiu
+para libx264 sem aviso (ffmpeg 9 × driver 560); (4) alerta de terceiros com falso positivo em plano muito aberto.
+**Limites honestos:** o enquadramento de plano aberto com duas pessoas distantes usa "fit" (quadro inteiro com
+fundo desfocado), menos dinâmico que um split; o corte 11 contém ~10 s de animação de terceiros (filme comentado)
+que a IA não vê (só lê a transcrição); o QA agora alerta, mas a seleção ainda não evita esses trechos.
+
+### Gemini e a produção (atenção)
+A chave é do nível gratuito (20 req/dia por modelo) e compartilhada com os pipelines. Hoje houve 429 diário em
+3.8, 3.6 e 3.5 Flash; **2 chamadas minhas usaram `gemini-3.5-flash`, o modelo de roteiros da produção**, antes de
+eu excluí-lo das cadeias. Pode ter reduzido a cota da produção hoje.
+
+### Não feito / bloqueado (decisões do usuário)
+- DISC-13: emenda de métricas derivadas do YouTube (sem ela o radar autônomo completo fica desligado).
+- Chave Gemini própria e paga (ADR-015). INF-04: disco externo (doc 10). TRX-03: cuBLAS/cuDNN.
+- TRX-05: token do Hugging Face para pyannote. ANL-01/PUB-*: OAuth dos canais. DISC-08: registrar o `tick` no
+  Agendador do Windows. Driver NVIDIA ≥ 610 (opcional: permitiria ffmpeg 9).
+- Nada publicado, nenhum serviço contratado, nada em `auto/` ou `app/` alterado.
+
+### Próximos passos
+1. Seleção evitar trechos sem ninguém em cena (inserções) além de alertar; split com zoom para plano aberto.
+2. Presets de legenda por canal; ajuste de timestamps e cadastro de licença pelo painel.
+3. Fase 5 (publicação com Upload-Post, ainda desligada) só depois das decisões acima.
 
 ## 2026-12-24 — Sessão 1
 

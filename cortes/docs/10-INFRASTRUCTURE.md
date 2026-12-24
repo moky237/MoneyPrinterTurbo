@@ -17,6 +17,29 @@
 A GTX 1070 8 GB e a segunda 1050 Ti citadas no pedido **não estão nesta máquina**. As decisões abaixo valem para
 o que existe; quando as outras placas forem instaladas, cada uma vira um worker separado.
 
+## Discos (verificado de novo em 2026-12-24, sessão 2)
+Só há **dois SSDs SATA de 480 GB**, sem espaço não alocado: SanDisk SSD PLUS (C:, ~20 GB livres de 446; o espaço
+livre varia porque outros programas escrevem nele) e Kingston SA400 (E:, ~21 GB livres de 446). Não há HD externo,
+unidade de rede nem outro volume montado. A plataforma usa `CORTES_DATA_DIR=E:/cortes-data` (hoje 338 MB, com o vídeo
+de teste referenciado no lugar) e `cortes/.venv` no C: (499 MB). Nenhum arquivo pessoal ou de outro projeto foi apagado.
+
+**Consumo medido por vídeo:** fonte 1080p de 13 min = 293 MB (webm). Cada corte renderizado de ~60–70 s ≈ 40–45 MB
+(NVENC CQ 20, 8 Mb/s). Temporários do render (WAV + ASS) < 20 MB por corte, apagados no fim. Transcrições e
+análises ficam no banco (KB). Um podcast de 1 h em 1080p (1–3 GB) + 10 cortes (~450 MB) cabe no E:, mas poucos
+desses de uma vez.
+
+**Alternativas de armazenamento (decisão do usuário, INF-04):**
+| Opção | Custo aproximado | Prós | Contras |
+|---|---|---|---|
+| HD externo USB 3 (2–4 TB) | compra única | barato por TB, plug-and-play, `CORTES_DATA_DIR` aponta para ele | mais lento (bom para arquivo, ok para render) |
+| SSD externo USB-C (1–2 TB) | compra única, maior | rápido | mais caro |
+| 3º disco interno (SATA livre na placa-mãe?) | compra única | melhor desempenho | precisa abrir o PC; conferir porta livre |
+| Armazenamento da VPS + worker remoto (INF-02) | já existe | separa mídia do PC | upload/download de GB; banda |
+| Objeto na nuvem (Cloudflare R2 / Backblaze B2) | da ordem de US$ 6–15/TB/mês (B2/R2; valores de memória, conferir antes de decidir) | durável, para arquivo frio dos renders aprovados | serviço pago (precisa de autorização); latência |
+| Limpeza feita pelo próprio usuário | 0 | imediato | só o usuário sabe o que pode sair |
+Recomendação: HD/SSD externo para mídia e renders; o banco e os modelos ficam onde estão. Política de retenção já
+prevista: apagar a mídia fonte depois que os cortes forem aprovados/publicados e manter só os renders.
+
 ## Limites e consequências
 - **Disco é o gargalo nº 1.** Um podcast de 1 h em 1080p tem 1–3 GB. Com 7 GB livres no C:, o processamento
   precisa ir para outro disco (`CORTES_DATA_DIR`), com limpeza automática de temporários (FND-10) e política de

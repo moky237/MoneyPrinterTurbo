@@ -1,6 +1,11 @@
 # 05 — Seleção de cortes e Viral Score
 
-**Estado:** desenho (Fase 3). Nada implementado.
+**Estado (2026-12-24, sessão 2):** implementado (`cortes/analysis/`, `cortes/selection/`, `cortes/llm/`; ADR-015
+e ADR-017) e rodado com IA real num vídeo licenciado (PROGRESS). O que está abaixo foi o desenho; as diferenças:
+unidades com tempo por palavra (`[uN mm:ss]`), fronteiras de assunto por TextTiling, avaliador independente com
+veto (< 50 descarta), todos os cortes passam pelo avaliador (sem veredito = não selecionado), ajuste do avaliador
+limitado a ±3 unidades e proibido de entrar em trecho de terceiros, licença rechecada antes de enviar qualquer
+texto à IA. Viral Score final = 0,6 × (rubrica ponderada + ajuste determinístico) + 0,4 × nota do avaliador.
 
 ## Etapas
 1. **Segmentação estrutural** (sem LLM): unidades = frases completas (pontuação + pausas da transcrição);

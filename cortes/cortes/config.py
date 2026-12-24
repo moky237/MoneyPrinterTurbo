@@ -48,6 +48,12 @@ class Settings:
     # (Developer Policies: dados de API não autorizados pelo dono não podem ser guardados > 30 dias).
     third_party_metrics_ttl_days: int = field(default_factory=lambda: int(_env("METRICS_TTL_DAYS", "30")))
 
+    # Métricas DERIVADAS de dados da YouTube Data API (Trend Score, comparação com o canal, assuntos, promoção
+    # automática de canais). As Developer Policies (III.E.4.h + guia oficial) dizem: "If you have not applied for
+    # this permission and/or your use case has not been approved, don't create derived metrics". Desligado até o
+    # projeto aderir à emenda de métricas derivadas (auditoria "Analytics & Reporting"). Ver docs/13 e R5.
+    yt_derived_metrics: bool = field(default_factory=lambda: _env("YT_DERIVED_METRICS", "0") == "1")
+
     @property
     def db_url(self) -> str:
         if self.database_url:

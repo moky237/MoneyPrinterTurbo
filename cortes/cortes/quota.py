@@ -27,11 +27,16 @@ class Bucket:
     reserve_pct: float = 0.1  # fatia guardada para operações manuais/urgentes
 
 
-# ATENÇÃO: limites conferidos na pesquisa de 2026-12-24 (docs/research/R2). Os de 2026 (baldes próprios de
-# search e insert) vieram de páginas que não conferi à mão: confirmar no console do Google Cloud antes de
-# depender deles. Na dúvida, o código trata search como caro (ver youtube.COSTS).
+# Limites da YouTube Data API desde a "granular quota" de 2026-06 (revision history oficial, docs/research/R2):
+# - balde geral: 10.000 unidades/dia;
+# - search.list: balde próprio de 100 chamadas/dia (1 unidade cada);
+# - videos.batchGetStats: balde próprio de 10.000 chamadas/dia.
+# Conferido em 2026-12-24 com a chave real: batchGetStats existe e responde (docs/03). Os LIMITES dos baldes
+# próprios não aparecem na resposta da API: conferir no console do Google Cloud (DISC-07).
 BUCKETS: dict[str, Bucket] = {
     "youtube.data.default": Bucket("youtube.data.default", 10_000),
+    "youtube.search": Bucket("youtube.search", 100),
+    "youtube.stats": Bucket("youtube.stats", 10_000),
 }
 
 
@@ -51,6 +56,9 @@ def quota_day(bucket: Bucket, now_utc: datetime | None = None) -> str:
 
 def reserve(caller: Session, bucket_name: str, units: int, *, urgent: bool = False,
             now_utc: datetime | None = None) -> int:
+    # CONTRATO: quem chama não pode estar com transação de ESCRITA aberta. A reserva roda numa conexão própria
+    # (para não comitar a sessão alheia) e o SQLite tem um escritor por vez: seria autobloqueio. Comitar antes
+    # de chamar a API (o que também evita segurar lock durante chamada de rede). Achado no teste real de 2026-12-24.
     """Reserva `units`; devolve o total usado no dia. Levanta QuotaExceeded sem gastar nada se não couber.
 
     Usa sessão PRÓPRIA (mesma conexão de banco) e não comita o trabalho pendente de quem chamou.

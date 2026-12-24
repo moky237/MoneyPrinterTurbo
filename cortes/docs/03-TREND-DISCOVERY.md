@@ -1,7 +1,28 @@
 # 03 — Descoberta de tendências e Trend Score
 
-**Estado:** implementado (`cortes/trends/`, `cortes/youtube.py`, `cortes/quota.py`) e coberto por testes
-unitários. **Não testado contra a API real** (falta `CORTES_YOUTUBE_API_KEY`): issue DISC-06.
+**Estado (2026-12-24, sessão 2):** implementado e **testado contra a API real** (1 ciclo; o 2º ciclo de snapshots
+está em DISC-06). Radar autônomo (ADR-012) implementado. **Trava de conformidade:** sem a emenda de métricas
+derivadas do YouTube (ADR-011), `CORTES_YT_DERIVED_METRICS=0` e o radar só mostra dados brutos e médias simples;
+Trend Score, assuntos, notas de candidato, aprendizado e promoção automática ficam desligados.
+
+## Radar autônomo (sem cadastro manual)
+1. **Perfis de descoberta** (`profile-add`): nicho, palavras-chave, palavras negativas, região, idioma, categorias
+   em alta, buscas por execução, janela de busca, teto de fontes monitoradas.
+2. `discover auto` (a cada 6 h via `tick`): buscas em rodízio (balde `youtube.search`) + vídeos em alta das
+   categorias → registra vídeos e canais (`discovered_via=search|trending|related`) → metadados → perfil dos canais
+   (inscritos, proporção de vídeos longos; 50 canais por unidade).
+3. Com derivadas: histórico do canal (linha de base por formato), Trend Score trend-v2, saturação por assunto,
+   nota do candidato (melhor trend, nicho, potencial de corte, qualidade aprendida, bônus de canal pequeno
+   viralizando), promoção dos melhores, rebaixamento dos fracos, expansão pelos canais em destaque.
+4. `discover sources` (a cada 1 h) checa só as fontes vencidas; o intervalo de cada fonte depende da qualidade
+   aprendida (`trends/sources.py`).
+5. Assuntos (`trends/topics.py`): termos que aparecem em ≥ 2 canais nas últimas 72 h, com momentum e saturação;
+   "cedo" = crescendo e ainda pouco saturado (oportunidade antes da saturação).
+6. **Descoberta não autoriza nada.** Produzir exige licença (`can_process`); publicar exige `check_publication`.
+
+O Trend Score atual é `trend-v2` (pesos em `trends/score.py`: velocity .12, growth .12, acceleration .10,
+engagement .08, freshness .12, outperformance .24, niche .12, reuse .10; Short ≤ 180 s tem linha de base própria).
+A tabela abaixo descreve a v1 e fica como histórico.
 
 ## Pipeline
 1. **Fontes monitoradas** (`sources.monitored`): `channels.list` 1 vez (guarda a playlist de uploads) →

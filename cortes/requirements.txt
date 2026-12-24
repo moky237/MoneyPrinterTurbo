@@ -1,0 +1,18 @@
+# Ambiente próprio da plataforma (cortes/.venv). Instalar com:
+#   python -m venv .venv && .venv/Scripts/python -m pip install --no-cache-dir -r requirements.txt
+SQLAlchemy==2.1.10
+httpx==0.29.0
+pydantic==2.14.4
+fastapi==0.168.4
+starlette==1.11.2
+uvicorn[standard]==0.58.0
+psutil==7.2.2
+numpy==2.5.5
+opencv-python-headless==5.1.0.95
+av==19.1.0
+faster-whisper==1.2.1
+ctranslate2==4.9.4
+# FIXADO em 0.6.0 (ffmpeg 7.1): o 0.8.x traz ffmpeg 9.0.2, cujo NVENC exige driver NVIDIA >= 610 (API 13.1).
+# Esta máquina tem driver 560.94 (API 12.2). Com driver novo, pode subir; ou aponte CORTES_FFMPEG para outro binário.
+imageio-ffmpeg==0.6.0
+pytest==9.2.0

@@ -72,7 +72,22 @@ class Source(Base):
     url: Mapped[str] = mapped_column(Text, default="")
     uploads_playlist_id: Mapped[str] = mapped_column(String(128), default="")
     monitored: Mapped[bool] = mapped_column(Boolean, default=False)
-    discovered_via: Mapped[str] = mapped_column(String(64), default="manual")  # manual|search|related
+    discovered_via: Mapped[str] = mapped_column(String(64), default="manual")  # manual|search|trending|related
+    # Perfil público do canal (inscritos, views, nº de vídeos) e linha de base do histórico recente
+    # (mediana do alcance normalizado por idade, separada para Shorts e vídeos longos). Dado de API de terceiro:
+    # sujeito ao TTL de 30 dias (purge_third_party_metrics limpa "profile" junto com os snapshots).
+    profile: Mapped[dict] = mapped_column(JSON, default=dict)
+    profiled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # Nota de candidato a monitoramento (0-100) e motivo; a descoberta automática promove os melhores.
+    candidate_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    monitor_reason: Mapped[str] = mapped_column(Text, default="")
+    discovery_profile_id: Mapped[int | None] = mapped_column(ForeignKey("discovery_profiles.id"), nullable=True)
+    # Aprendizado por fonte: média móvel (EMA) da qualidade das oportunidades desta fonte (0-100) e nº de amostras.
+    # Alimentada pelo Trend Score dos vídeos (se métricas derivadas liberadas) e por aprovações de cortes (dado nosso).
+    quality: Mapped[float | None] = mapped_column(Float, nullable=True)
+    quality_n: Mapped[int] = mapped_column(Integer, default=0)
+    # Próxima verificação de uploads (frequência adaptativa: fonte boa = 1 h, fraca = 24 h).
+    next_check_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     # True quando a fonte é um canal NOSSO (métricas via OAuth do dono não têm o limite de 30 dias)
     owned: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
@@ -130,6 +145,8 @@ class Video(Base):
     duration_s: Mapped[float | None] = mapped_column(Float, nullable=True)
     language: Mapped[str] = mapped_column(String(16), default="")
     tags: Mapped[list] = mapped_column(JSON, default=list)
+    category_id: Mapped[str] = mapped_column(String(8), default="")
+    discovered_via: Mapped[str] = mapped_column(String(32), default="source")  # source|search|trending
     discovered_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
     # discovered -> (licença) -> acquired -> transcribed -> analyzed
     status: Mapped[str] = mapped_column(String(24), default="discovered")
@@ -166,6 +183,163 @@ class TrendScore(Base):
     score: Mapped[float] = mapped_column(Float)
     components: Mapped[dict] = mapped_column(JSON, default=dict)
     version: Mapped[str] = mapped_column(String(16))
+
+
+class DiscoveryProfile(Base):
+    """Perfil de descoberta (nicho/palavras-chave/região). Independe dos canais de publicação: descobrir
+    oportunidades não autoriza nem agenda nada (separação descoberta -> autorização -> produção -> publicação)."""
+    __tablename__ = "discovery_profiles"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(100), unique=True)
+    niche: Mapped[str] = mapped_column(String(100), default="")
+    keywords: Mapped[list] = mapped_column(JSON, default=list)        # termos de busca e de relevância
+    negative_keywords: Mapped[list] = mapped_column(JSON, default=list)
+    region: Mapped[str] = mapped_column(String(2), default="BR")
+    language: Mapped[str] = mapped_column(String(8), default="pt")
+    trending_categories: Mapped[list] = mapped_column(JSON, default=list)  # ids de categoria p/ mostPopular
+    searches_per_run: Mapped[int] = mapped_column(Integer, default=3)      # do balde youtube.search
+    search_window_h: Mapped[int] = mapped_column(Integer, default=72)
+    max_monitored_sources: Mapped[int] = mapped_column(Integer, default=40)
+    profile_channels_per_run: Mapped[int] = mapped_column(Integer, default=10)
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    state: Mapped[dict] = mapped_column(JSON, default=dict)  # rodízio de palavras-chave, última execução
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class Topic(Base):
+    """Assunto/personalidade detectado nos títulos e tags do radar (heurístico, sem LLM)."""
+    __tablename__ = "topics"
+    __table_args__ = (UniqueConstraint("key", "language"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    key: Mapped[str] = mapped_column(String(120))     # forma normalizada (minúsculas, sem acento)
+    label: Mapped[str] = mapped_column(String(200))   # forma mais frequente como apareceu
+    kind: Mapped[str] = mapped_column(String(16), default="term")  # term | entity
+    language: Mapped[str] = mapped_column(String(8), default="")
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    last_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+
+
+class TopicSnapshot(Base):
+    __tablename__ = "topic_snapshots"
+    __table_args__ = (Index("ix_topic_snap", "topic_id", "taken_at"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    topic_id: Mapped[int] = mapped_column(ForeignKey("topics.id"))
+    taken_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    videos: Mapped[int] = mapped_column(Integer, default=0)
+    channels: Mapped[int] = mapped_column(Integer, default=0)
+    momentum: Mapped[float] = mapped_column(Float, default=0.0)
+    score: Mapped[float] = mapped_column(Float, default=0.0)
+    details: Mapped[dict] = mapped_column(JSON, default=dict)
+
+
+# --------------------------------------------------------------------------- produção (Fase 3/4)
+class MediaAsset(Base):
+    """Arquivo audiovisual AUTORIZADO que entrou no sistema (nunca baixado do YouTube)."""
+    __tablename__ = "media_assets"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    sha256: Mapped[str] = mapped_column(String(64), unique=True)
+    path: Mapped[str] = mapped_column(Text)
+    original_name: Mapped[str] = mapped_column(Text, default="")
+    # own (gravação nossa) | license (fonte com licença) | fixture (teste sintético)
+    origin: Mapped[str] = mapped_column(String(16))
+    source_id: Mapped[int | None] = mapped_column(ForeignKey("sources.id"), nullable=True)
+    license_id: Mapped[int | None] = mapped_column(ForeignKey("licenses.id"), nullable=True)
+    video_id: Mapped[int | None] = mapped_column(ForeignKey("videos.id"), nullable=True)
+    title: Mapped[str] = mapped_column(Text, default="")
+    language: Mapped[str] = mapped_column(String(16), default="")
+    duration_s: Mapped[float] = mapped_column(Float, default=0.0)
+    width: Mapped[int] = mapped_column(Integer, default=0)
+    height: Mapped[int] = mapped_column(Integer, default=0)
+    fps: Mapped[float] = mapped_column(Float, default=0.0)
+    has_audio: Mapped[bool] = mapped_column(Boolean, default=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, default=0)
+    # ingested -> transcribed -> analyzed -> (cortes renderizados) | failed
+    status: Mapped[str] = mapped_column(String(16), default="ingested")
+    info: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class Transcript(Base):
+    """Transcrição em cache: a mesma mídia (sha256) com o mesmo modelo nunca é transcrita duas vezes."""
+    __tablename__ = "transcripts"
+    __table_args__ = (UniqueConstraint("media_id", "model"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    media_id: Mapped[int] = mapped_column(ForeignKey("media_assets.id"))
+    model: Mapped[str] = mapped_column(String(64))   # ex.: faster-whisper:small:int8
+    language: Mapped[str] = mapped_column(String(16), default="")
+    path: Mapped[str] = mapped_column(Text)          # JSON com segmentos e palavras
+    words: Mapped[int] = mapped_column(Integer, default=0)
+    seconds: Mapped[float] = mapped_column(Float, default=0.0)   # tempo de processamento
+    rtf: Mapped[float] = mapped_column(Float, default=0.0)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class Analysis(Base):
+    """Análise de conteúdo de um vídeo longo (mapa, capítulos, participantes) e a seleção de cortes."""
+    __tablename__ = "analyses"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    media_id: Mapped[int] = mapped_column(ForeignKey("media_assets.id"))
+    transcript_id: Mapped[int] = mapped_column(ForeignKey("transcripts.id"))
+    provider: Mapped[str] = mapped_column(String(64), default="")
+    version: Mapped[str] = mapped_column(String(16), default="")
+    video_map: Mapped[dict] = mapped_column(JSON, default=dict)
+    stats: Mapped[dict] = mapped_column(JSON, default=dict)   # chamadas, tokens, custo, tempo
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class Clip(Base):
+    __tablename__ = "clips"
+    __table_args__ = (Index("ix_clip_media", "media_id", "status"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    media_id: Mapped[int] = mapped_column(ForeignKey("media_assets.id"))
+    analysis_id: Mapped[int | None] = mapped_column(ForeignKey("analyses.id"), nullable=True)
+    channel_id: Mapped[int | None] = mapped_column(ForeignKey("channels.id"), nullable=True)
+    start_s: Mapped[float] = mapped_column(Float)
+    end_s: Mapped[float] = mapped_column(Float)
+    first_unit: Mapped[int] = mapped_column(Integer, default=0)
+    last_unit: Mapped[int] = mapped_column(Integer, default=0)
+    title: Mapped[str] = mapped_column(Text, default="")
+    hook: Mapped[str] = mapped_column(Text, default="")
+    alt_titles: Mapped[list] = mapped_column(JSON, default=list)
+    topic: Mapped[str] = mapped_column(Text, default="")
+    rationale: Mapped[str] = mapped_column(Text, default="")
+    context_note: Mapped[str] = mapped_column(Text, default="")  # contexto que precisa aparecer no corte
+    viral_score: Mapped[float] = mapped_column(Float, default=0.0)
+    components: Mapped[dict] = mapped_column(JSON, default=dict)
+    judge: Mapped[dict] = mapped_column(JSON, default=dict)      # 2ª avaliação independente
+    judge_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    duplicate_of: Mapped[int | None] = mapped_column(ForeignKey("clips.id"), nullable=True)
+    # candidate | selected | rejected | approved | rendered | failed
+    status: Mapped[str] = mapped_column(String(16), default="candidate")
+    reject_reason: Mapped[str] = mapped_column(Text, default="")
+    render_path: Mapped[str] = mapped_column(Text, default="")
+    thumb_path: Mapped[str] = mapped_column(Text, default="")
+    render_info: Mapped[dict] = mapped_column(JSON, default=dict)
+    quality_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    qa: Mapped[dict] = mapped_column(JSON, default=dict)
+    reviewed_by: Mapped[str] = mapped_column(String(100), default="")
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class LLMCall(Base):
+    """Registro (e cache) de chamadas a provedores de IA: tokens, custo estimado, latência."""
+    __tablename__ = "llm_calls"
+    __table_args__ = (Index("ix_llm_hash", "request_hash"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    provider: Mapped[str] = mapped_column(String(32))
+    model: Mapped[str] = mapped_column(String(64))
+    purpose: Mapped[str] = mapped_column(String(64), default="")
+    request_hash: Mapped[str] = mapped_column(String(64))
+    input_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    output_tokens: Mapped[int] = mapped_column(Integer, default=0)
+    cost_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    latency_ms: Mapped[int] = mapped_column(Integer, default=0)
+    ok: Mapped[bool] = mapped_column(Boolean, default=True)
+    error: Mapped[str] = mapped_column(Text, default="")
+    response: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
 # --------------------------------------------------------------------------- fila / workers

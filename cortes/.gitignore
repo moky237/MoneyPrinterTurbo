@@ -7,3 +7,6 @@ __pycache__/
 *.db-shm
 .env
 *.env
+
+# o .gitignore da raiz ignora test_*.py (scripts de debug do repo); os testes da plataforma DEVEM ir para o git
+!tests/test_*.py
