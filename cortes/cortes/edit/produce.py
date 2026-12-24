@@ -10,7 +10,7 @@ from pathlib import Path
 
 from sqlalchemy.orm import Session
 
-from ..analysis.segment import clip_signals
+from ..analysis.segment import clip_signals, ends_with_sentence, starts_with_context_word
 from ..analysis.units import build_units, flatten_words
 from ..clock import utcnow
 from ..config import get_settings
@@ -28,8 +28,37 @@ from .render import render
 log = logging.getLogger("cortes.produce")
 
 
+def _inside(w: dict, a: float, b: float) -> bool:
+    """Palavra pertence ao corte se o MEIO dela está dentro: o marcador cortado do começo ("E", "Então") não volta
+    pela margem, e a palavra de borda não entra pela metade."""
+    return a <= (w["s"] + w["e"]) / 2 <= b
+
+
 def _words_in(transcript: dict, a: float, b: float) -> list[dict]:
-    return [w for sg in transcript["segments"] for w in sg["words"] if w["e"] > a and w["s"] < b]
+    return [w for sg in transcript["segments"] for w in sg["words"] if _inside(w, a, b)]
+
+
+ANCHOR_TOL_S = 0.5
+
+
+def anchor_refined(ref: list[dict], first_pass: list[dict], a: float, b: float) -> list[dict]:
+    """Palavras do 2º passo que correspondem ao corte, ancoradas pelo TEXTO da 1ª e da última palavra do 1º passo.
+
+    Os tempos do modelo maior diferem dos do 1º passo em até alguns décimos: filtrar só por tempo tirava a 1ª/última
+    palavra real (e o áudio dela, porque a EDL segue as palavras) ou trazia de volta o marcador cortado."""
+    from ..trends.signals import normalize
+    inside = [i for i, w in enumerate(ref) if _inside(w, a, b)]
+    if not first_pass:
+        return [ref[i] for i in inside]
+    f0, l0 = first_pass[0], first_pass[-1]
+    nf, nl = normalize(f0["w"]), normalize(l0["w"])
+    ci = [i for i, w in enumerate(ref) if normalize(w["w"]) == nf and abs(w["s"] - f0["s"]) <= ANCHOR_TOL_S]
+    cj = [j for j, w in enumerate(ref) if normalize(w["w"]) == nl and abs(w["e"] - l0["e"]) <= ANCHOR_TOL_S]
+    i = min(ci, key=lambda k: abs(ref[k]["s"] - f0["s"])) if ci else (inside[0] if inside else None)
+    j = min(cj, key=lambda k: abs(ref[k]["e"] - l0["e"])) if cj else (inside[-1] if inside else None)
+    if i is None or j is None or j < i:
+        return [ref[k] for k in inside]
+    return ref[i:j + 1]
 
 
 def _speech_intervals(words: list[dict], join_gap: float = 0.35) -> list[tuple[float, float]]:
@@ -40,6 +69,27 @@ def _speech_intervals(words: list[dict], join_gap: float = 0.35) -> list[tuple[f
         else:
             out.append([w["s"], w["e"]])
     return [(a, b) for a, b in out]
+
+
+HEAD_S, TAIL_S = 0.05, 0.30   # respiro antes da 1ª e depois da última palavra
+GUARD_S = 0.02                # distância mínima da palavra vizinha que ficou fora do corte
+
+
+def render_window(clip_words: list[dict], all_words: list[dict], start: float, end: float) -> tuple[float, float]:
+    """Janela da fonte a decodificar: o corte [start, end] com respiro nas bordas.
+
+    `end` vem do fim da última palavra do 1º passo, que às vezes tem duração ~0 (whisper): cortar ali engolia a
+    última palavra (medido: "mar." ficava com 0,018 s). O respiro nunca entra na palavra vizinha que ficou de fora
+    (o marcador "E"/"Então" cortado do começo não volta)."""
+    before = [w["e"] for w in all_words if w["e"] <= start + 1e-6 and not _inside(w, start, end)]
+    after = [w["s"] for w in all_words if w["s"] >= end - 1e-6 and not _inside(w, start, end)]
+    lo = max(before) + GUARD_S if before else 0.0
+    hi = min(after) - GUARD_S if after else end + 1.0
+    first_s = min([start] + [w["s"] for w in clip_words[:1]])
+    last_e = max([end] + [w["e"] for w in clip_words[-1:]])
+    r0 = max(lo, first_s - HEAD_S) if lo < start else start
+    r1 = min(hi, last_e + TAIL_S) if hi > end else end
+    return min(r0, start), max(r1, end)
 
 
 RENDERABLE = {"selected", "approved", "rendered", "failed"}
@@ -71,7 +121,8 @@ def produce_clip(s: Session, clip: Clip, refine_model: str | None = "medium", re
     decision = assert_can_process(s, asset, "render")
     tr = s.query(Transcript).filter_by(media_id=asset.id).order_by(Transcript.id).first()
     data = load_transcript(tr)
-    units = build_units(flatten_words(data))
+    flat = flatten_words(data)
+    units = build_units(flat)
     start, end = clip.start_s, clip.end_s
     settings = get_settings()
     out_dir = settings.data_dir / "renders" / f"media-{asset.id}"
@@ -82,12 +133,12 @@ def produce_clip(s: Session, clip: Clip, refine_model: str | None = "medium", re
 
     # 1) 2º passo da transcrição na janela do corte (legenda mais fiel); cai para o small se falhar
     t0 = time.perf_counter()
-    words, refine_used = _words_in(data, start - 0.05, end + 0.05), "small"
+    words, refine_used = _words_in(data, start, end), "small"
     if refine_model:
         try:
             ref = transcribe_window(asset.path, max(0.0, start - 0.4), end + 0.4, (asset.language or "")[:2] or None,
                                     size=refine_model, cache_key=asset.sha256)
-            rw = [w for sg in ref["segments"] for w in sg["words"] if w["e"] > start - 0.05 and w["s"] < end + 0.05]
+            rw = anchor_refined([w for sg in ref["segments"] for w in sg["words"]], words, start, end)
             if rw and 0.6 <= len(rw) / max(1, len(words)) <= 1.5:  # proteção contra alucinação/perda grande
                 words, refine_used = rw, refine_model
         except Exception as e:  # modelo ausente/erro: segue com a transcrição do 1º passo
@@ -96,6 +147,8 @@ def produce_clip(s: Session, clip: Clip, refine_model: str | None = "medium", re
 
     # 2) EDL (remoção de pausas)
     t0 = time.perf_counter()
+    all_small = [w for sg in data["segments"] for w in sg["words"]]
+    start, end = render_window(words, all_small, start, end)   # a partir daqui: janela com respiro
     edl = build_edl(words, start, end, asset.fps or 30.0, remove_pauses=remove_pauses)
     step("edl", t0)
 
@@ -131,7 +184,10 @@ def produce_clip(s: Session, clip: Clip, refine_model: str | None = "medium", re
 
     # 7) QA
     t0 = time.perf_counter()
-    sig = clip_signals(units, clip.first_unit, clip.last_unit)
+    sig = clip_signals(units, clip.first_unit, clip.last_unit, flat)
+    if out_words:   # borda medida no que vai ao ar (palavras da legenda final), não na seleção
+        sig = {**sig, "starts_with_context_word": starts_with_context_word(" ".join(w["w"] for w in out_words)),
+               "ends_with_sentence": ends_with_sentence(out_words[-1]["w"]), "edges_from": "legenda final"}
     report = qa.check(out, edl.duration, vis, sig, ass.count("Dialogue: 1,"))
     step("qa", t0)
 

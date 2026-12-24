@@ -5,7 +5,9 @@ Fluxo (desenho baseado em docs/research/R4):
 2. MAPA do vídeo inteiro (IA "main"): resumo, participantes, capítulos, trechos de terceiros, alerta de injeção;
 3. PROPOSTAS por bloco de ~15 min com 75 s de sobreposição, com o mapa como contexto global; a IA aponta
    ids de unidade (nunca segundos) e dá notas 1-5 de rubrica DEPOIS da análise;
-4. validação no código: ids existentes, duração na faixa, fora dos trechos de terceiros;
+4. validação no código: ids existentes, duração na faixa, fora dos trechos de terceiros e dos trechos SEM
+   NINGUÉM EM CENA vistos na imagem (inserção de filme, ilustração, vinheta: a IA só lê a transcrição e não vê);
+   bordas corrigidas de forma determinística (marcador de discurso no começo, fim em final de frase; SEL-09);
 5. Viral Score viral-v1 = rubrica ponderada (0-100) + ajuste determinístico (-15..+5);
 6. deduplicação por sobreposição temporal e por similaridade de texto;
 7. 2ª avaliação independente (IA "judge", outro modelo): vê só o texto do corte, sem notas, em ordem
@@ -23,8 +25,9 @@ from dataclasses import dataclass
 
 from sqlalchemy.orm import Session
 
+from ..analysis.boundaries import BLOCK_TOLERANCE_S, Constraints, refine_bounds, violation
 from ..analysis.segment import clip_signals, deterministic_adjustment, topic_boundaries
-from ..analysis.units import Unit, build_units, compact_text, flatten_words, fmt_ts
+from ..analysis.units import Unit, Word, build_units, compact_text, flatten_words, fmt_ts
 from ..llm import LLMRequest, LLMRouter, untrusted
 from ..llm.base import SECURITY_PREAMBLE
 from ..models import Analysis, Clip, MediaAsset, Transcript
@@ -39,6 +42,9 @@ JUDGE_VETO = 50.0    # nota do avaliador abaixo disso descarta, mesmo com Viral 
 WEIGHTS = {"hook": 0.24, "standalone": 0.22, "payoff": 0.18, "value_emotion": 0.16, "clarity": 0.10, "quotability": 0.10}
 CHUNK_S = 15 * 60
 OVERLAP_S = 75
+# abaixo disso o vídeo é de formato sem rosto (tela, slides, animação): bloquear "sem gente" bloquearia tudo.
+# Baixo de propósito: vídeo de comentário/react com metade de cenas inseridas é justamente o que a checagem protege.
+MIN_PEOPLE_COVERAGE = 0.15
 
 
 @dataclass
@@ -50,6 +56,7 @@ class SelectionConfig:
     keep_threshold: float = 58.0   # nota final mínima para "selected"
     min_clips: int = 3             # se poucos passarem, os melhores restantes entram marcados "abaixo do limiar"
     language: str = "pt-BR"
+    avoid_faceless: bool = True    # evita trechos sem ninguém em cena (possível inserção de terceiros)
 
 
 def viral_score(rubric: dict, adj: float) -> float:
@@ -122,7 +129,21 @@ def build_map(router: LLMRouter, units: list[Unit], segments: list[dict], title:
                                       purpose="map"), role="main").data
 
 
-def propose(router: LLMRouter, units: list[Unit], vmap: VideoMap, a: int, b: int, cfg: SelectionConfig) -> list:
+def blocked_unit_ranges(units: list[Unit], spans: list[tuple[float, float]], a: int = 0,
+                        b: int | None = None) -> list[tuple[int, int, float, float]]:
+    """Unidades (do bloco a..b) que caem em trecho sem ninguém em cena: [(1ª, última, início, fim)]."""
+    b = len(units) - 1 if b is None else b
+    out = []
+    for sp in spans:
+        s0, s1 = sp[0], sp[1]
+        ids = [u.id for u in units[a:b + 1] if min(u.end, s1) - max(u.start, s0) >= BLOCK_TOLERANCE_S]
+        if ids:
+            out.append((ids[0], ids[-1], s0, s1))
+    return out
+
+
+def propose(router: LLMRouter, units: list[Unit], vmap: VideoMap, a: int, b: int, cfg: SelectionConfig,
+            blocked: list[tuple[float, float]] = ()) -> list:
     ctx = (f"Resumo do vídeo inteiro: {vmap.summary}\nFormato: {vmap.format}\nParticipantes: "
            + "; ".join(f"{p.label} ({p.role})" for p in vmap.participants)
            + "\nCapítulos: " + "; ".join(f"u{c.start_unit}-u{c.end_unit} {c.title}" for c in vmap.chapters)
@@ -136,9 +157,31 @@ def propose(router: LLMRouter, units: list[Unit], vmap: VideoMap, a: int, b: int
               f"Duração de cada corte: entre {cfg.min_s:.0f} e {cfg.max_s:.0f} s (ideal {cfg.target}). "
               f"Proponha cerca de {want} candidatos deste bloco (u{a} a u{b}), de capítulos diferentes, se houver "
               f"material plausível; só devolva lista vazia se realmente nada servir.\n"
+              + _blocked_note(units, blocked, a, b) +
               f"Bloco:\n{untrusted(compact_text(units, a, b))}")
     return router.complete(LLMRequest(system=PROPOSE_SYSTEM, prompt=prompt, schema=Proposals, temperature=0.4,
                                       max_output_tokens=12000, purpose="propose"), role="main").data.proposals
+
+
+def _blocked_note(units: list[Unit], spans, a: int, b: int) -> str:
+    rng = blocked_unit_ranges(units, list(spans), a, b)
+    if not rng:
+        return ""
+    # vem da análise de imagem feita pelo código (não da transcrição): é restrição, fora do bloco não confiável
+    return ("Trechos SEM NINGUÉM EM CENA ou EM OUTRO FORMATO (barras pretas) detectados na imagem pelo sistema "
+            "(provável inserção de filme, ilustração, vinheta, imagem de arquivo ou reportagem; material "
+            "possivelmente de terceiros). O corte NÃO pode conter: "
+            + "; ".join(f"u{x}-u{y} ({fmt_ts(s0)}-{fmt_ts(s1)})" for x, y, s0, s1 in rng) + ".\n")
+
+
+def _clip_text_for_judge(units: list[Unit], c: dict) -> str:
+    """Texto do corte como vai ao ar: sem o marcador de discurso cortado do começo."""
+    lines = compact_text(units, c["first"], c["last"]).split("\n")
+    n = (c.get("signals") or {}).get("lead_trim_words", 0)
+    if n:
+        u = units[c["first"]]
+        lines[0] = f"[u{u.id} {fmt_ts(c['start'])}] " + " ".join(u.text.split()[n:])
+    return "\n".join(lines)
 
 
 def judge(router: LLMRouter, units: list[Unit], cands: list[dict], seed: int = 0) -> dict[str, dict]:
@@ -146,7 +189,7 @@ def judge(router: LLMRouter, units: list[Unit], cands: list[dict], seed: int = 0
     random.Random(seed).shuffle(order)
     blocks = []
     for c in order:
-        txt = compact_text(units, c["first"], c["last"])
+        txt = _clip_text_for_judge(units, c)
         blocks.append(f"### corte {c['key']} ({c['end'] - c['start']:.0f} s, unidades u{c['first']}-u{c['last']})\n"
                       + untrusted(txt, "CORTE"))
     prompt = ("Avalie cada corte abaixo e devolva um veredito por clip_key. Se sugerir ajuste, use só ids de unidade "
@@ -167,7 +210,8 @@ def judge_score(v: dict) -> float:
 
 
 def _apply_adjustment(c: dict, v: dict, units: list[Unit], cfg: SelectionConfig,
-                      third: list[tuple[int, int]] = ()) -> None:
+                      third: list[tuple[int, int]] = (), words: list[Word] | None = None,
+                      blocked: list[tuple[float, float]] = ()) -> None:
     """Aplica o ajuste de início/fim sugerido pelo juiz se for pequeno (±3 unidades), válido e não piorar os sinais."""
     f = v.get("suggested_start_unit")
     l = v.get("suggested_end_unit")
@@ -178,32 +222,69 @@ def _apply_adjustment(c: dict, v: dict, units: list[Unit], cfg: SelectionConfig,
     if not (0 <= f <= l < len(units)):
         return
     a, b = c.get("chunk", (0, len(units) - 1))
-    if not (a <= f and l <= b) or any(not (l < x or f > y) for x, y in third):
-        return  # o ajuste não pode levar o corte para fora do bloco nem para trecho de terceiros
-    sig = clip_signals(units, f, l)
-    if not (cfg.min_s * 0.6 <= sig["duration"] <= cfg.max_s * 1.25):
-        return
+    sig = clip_signals(units, f, l, words)
+    cons = Constraints(a, b, cfg.min_s * 0.6, cfg.max_s * 1.25, list(third), list(blocked))
+    if violation(units, f, l, sig["start"], sig["end"], cons):
+        return  # fora do bloco, em trecho de terceiros/sem ninguém em cena ou fora da faixa de duração
     adj, why = deterministic_adjustment(sig, cfg.min_s, cfg.max_s)
     if adj < c["adj"]:
         return  # o ajuste pioraria (ex.: passa a começar com conectivo)
-    c.update(first=f, last=l, start=units[f].start, end=units[l].end, signals=sig, adj=adj, adj_why=why,
-             viral=viral_score(c["rubric"], adj), text=" ".join(u.text for u in units[f:l + 1]),
-             adjusted_by_judge=True)
+    old_first, old_last = c["first"], c["last"]   # o que o juiz viu (já depois da correção de bordas)
+    c.update(first=f, last=l, start=sig["start"], end=sig["end"], signals=sig, adj=adj, adj_why=why,
+             viral=viral_score(c["rubric"], adj), text=sig["text"], adjusted_by_judge=True)
     # o juiz avaliou a versão antiga: o início "ruim" foi corrigido, então não penaliza de novo
-    if f != c["p"].start_unit and not sig["starts_with_context_word"]:
+    if f != old_first and not sig["starts_with_context_word"]:
         v["start_ok"] = True
-    if l != c["p"].end_unit and sig["ends_with_sentence"]:
+    if l != old_last and sig["ends_with_sentence"]:
         v["end_ok"] = True
 
 
+def visual_check(asset: MediaAsset, cfg: SelectionConfig) -> tuple[list[tuple[float, float]], dict]:
+    """Trechos sem ninguém em cena no vídeo inteiro (amostra a 2 qps, em cache por sha256)."""
+    from pathlib import Path
+
+    from ..config import get_settings
+    if not cfg.avoid_faceless:
+        return [], {"status": "desligado na configuração"}
+    if not asset.path or not Path(asset.path).is_file():
+        return [], {"status": "indisponível: arquivo de vídeo não encontrado (o QA do render ainda alerta)"}
+    try:
+        from ..edit.qa import FACELESS_INSERT_S
+        from ..edit.vision import boxed_share, boxed_spans, faceless_spans, people_coverage, scan_people
+        t0 = time.perf_counter()
+        duration = float(asset.duration_s or 0)
+        if duration <= 0:
+            from ..media.probe import probe
+            duration = probe(asset.path).duration_s
+        smp = scan_people(asset.path, duration, get_settings().data_dir / "vision", asset.sha256)
+    except Exception as e:  # visão indisponível não impede a seleção; o QA do render ainda alerta
+        log.warning("checagem visual falhou: %s", e)
+        return [], {"status": f"indisponível: {e}"}
+    cov, bshare = people_coverage(smp), boxed_share(smp)
+    info = {"people_coverage": cov, "boxed_share": bshare, "samples": len(smp),
+            "seconds": round(time.perf_counter() - t0, 1)}
+    faceless = faceless_spans(smp, FACELESS_INSERT_S) if cov >= MIN_PEOPLE_COVERAGE else []
+    # vídeo todo (ou quase) com barras é o formato da própria fonte (ex.: 4:3), não inserção
+    boxed = boxed_spans(smp, FACELESS_INSERT_S) if bshare < 0.5 else []
+    spans = sorted([(a, b, "sem ninguém em cena") for a, b in faceless]
+                   + [(a, b, "em outro formato (barras pretas)") for a, b in boxed])
+    parts = [("sem gente: " + ("ativo" if cov >= MIN_PEOPLE_COVERAGE else "desligado (formato sem rosto)")),
+             ("barras: " + ("ativo" if bshare < 0.5 else "desligado (fonte inteira com barras)"))]
+    return spans, {**info, "status": "ativo" if spans or cov >= MIN_PEOPLE_COVERAGE else "desligado",
+                   "detail": "; ".join(parts), "faceless_spans": faceless, "boxed_spans": boxed}
+
+
 def select_clips(s: Session, asset: MediaAsset, tr: Transcript, router: LLMRouter,
-                 cfg: SelectionConfig | None = None, progress=None) -> Analysis:
+                 cfg: SelectionConfig | None = None, progress=None,
+                 faceless: list[tuple[float, float]] | None = None) -> Analysis:
+    """`faceless`: trechos sem ninguém em cena já conhecidos (testes); None = medir no vídeo."""
     from ..rights import assert_can_process
     assert_can_process(s, asset, "analyze")  # antes de mandar qualquer trecho para a IA externa
     cfg = cfg or SelectionConfig()
     t0 = time.perf_counter()
     data = load_transcript(tr)
-    units = build_units(flatten_words(data))
+    words = flatten_words(data)
+    units = build_units(words)
     if not units:
         raise ValueError("transcrição sem palavras")
     segments = topic_boundaries(units)
@@ -212,35 +293,44 @@ def select_clips(s: Session, asset: MediaAsset, tr: Transcript, router: LLMRoute
     def note(msg, p):
         if progress:
             progress(p, msg)
+    note("checagem visual (gente em cena)", 0.02)
+    if faceless is None:
+        faceless, visual = visual_check(asset, cfg)
+    else:
+        visual = {"status": "informado", "faceless_spans": faceless}
     note("mapa do vídeo", 0.05)
     vmap = build_map(router, units, segments, asset.title)
     third = [(c.start_unit, c.end_unit) for c in vmap.third_party_segments]
+
+    def score(x: int, y: int):
+        sg = clip_signals(units, x, y, words)
+        return (sg, *deterministic_adjustment(sg, cfg.min_s, cfg.max_s))
     raw: list[dict] = []
     rejected: list[dict] = []
     chunks = _chunks(units)
     for i, (a, b) in enumerate(chunks):
         note(f"propostas bloco {i + 1}/{len(chunks)}", 0.1 + 0.5 * i / max(1, len(chunks)))
-        for p in propose(router, units, vmap, a, b, cfg):
+        cons = Constraints(a, b, cfg.min_s * 0.6, cfg.max_s * 1.25, third, faceless)
+        for p in propose(router, units, vmap, a, b, cfg, faceless):
             f, l = p.start_unit, p.end_unit
             why = None
             if not (0 <= f <= l < len(units)):
                 why = f"ids fora da faixa (u{f}-u{l})"
             elif not (a <= f and l <= b):
                 why = f"ids fora do bloco enviado (u{f}-u{l} não está em u{a}-u{b})"
-            elif any(not (l < x or f > y) for x, y in third):
-                why = "sobrepõe trecho de terceiros apontado no mapa"
             if why:
                 rejected.append({"title": p.title, "reason": why})
                 continue
-            sig = clip_signals(units, f, l)
-            if sig["duration"] > cfg.max_s * 1.25 or sig["duration"] < cfg.min_s * 0.6:
-                rejected.append({"title": p.title, "reason": f"duração {sig['duration']:.0f}s fora da faixa"})
+            # bordas: corrige marcador/fim de frase e foge de trecho proibido sem perder o miolo da escolha
+            res, why = refine_bounds(units, words, f, l, cons, score)
+            if res is None:
+                rejected.append({"title": p.title, "reason": why})
                 continue
-            adj, adj_why = deterministic_adjustment(sig, cfg.min_s, cfg.max_s)
-            rub = p.rubric.model_dump()
-            raw.append({"key": f"c{len(raw) + 1}", "chunk": (a, b), "first": f, "last": l, "start": units[f].start, "end": units[l].end,
-                        "p": p, "signals": sig, "adj": adj, "adj_why": adj_why, "rubric": rub,
-                        "viral": viral_score(rub, adj), "text": " ".join(u.text for u in units[f:l + 1])})
+            sig, rub = res["signals"], p.rubric.model_dump()
+            raw.append({"key": f"c{len(raw) + 1}", "chunk": (a, b), "first": res["first"], "last": res["last"],
+                        "start": sig["start"], "end": sig["end"], "p": p, "signals": sig, "adj": res["adj"],
+                        "adj_why": res["adj_why"], "rubric": rub, "viral": viral_score(rub, res["adj"]),
+                        "text": sig["text"], "bounds_changed": res["changed"], "proposed": (f, l)})
     # deduplicação: mantém o de maior nota
     raw.sort(key=lambda c: -c["viral"])
     kept: list[dict] = []
@@ -259,7 +349,7 @@ def select_clips(s: Session, asset: MediaAsset, tr: Transcript, router: LLMRoute
     for c in kept:
         v = verdicts.get(c["key"])
         if v and v["verdict"] == "ajustar":
-            _apply_adjustment(c, v, units, cfg, third)
+            _apply_adjustment(c, v, units, cfg, third, words, faceless)
         c["judge"] = v or {}
         c["judge_score"] = judge_score(v) if v else None
         c["final"] = round(0.6 * c["viral"] + 0.4 * c["judge_score"], 1) if v else round(c["viral"] * 0.8, 1)
@@ -293,7 +383,8 @@ def select_clips(s: Session, asset: MediaAsset, tr: Transcript, router: LLMRoute
                    components={"version": VERSION, "rubric": c["rubric"], "viral_llm_plus_adj": c["viral"],
                                "adjustment": c["adj"], "adjustment_reasons": c["adj_why"], "signals": c["signals"],
                                "risks": p.risks, "judge_score": c["judge_score"], "key": c["key"],
-                               "adjusted_by_judge": c.get("adjusted_by_judge", False)},
+                               "adjusted_by_judge": c.get("adjusted_by_judge", False),
+                               "proposed_units": list(c["proposed"]), "bounds_changed": c["bounds_changed"]},
                    judge=c["judge"], judge_score=c["judge_score"], status=status, reject_reason=reason))
         n_sel += ok
     # poucos aprovados: completa até min_clips com os melhores não descartados, marcados
@@ -305,7 +396,7 @@ def select_clips(s: Session, asset: MediaAsset, tr: Transcript, router: LLMRoute
             cl.status, cl.reject_reason = "selected", "abaixo do limiar (incluído para atingir o mínimo)"
     an.stats = {"units": len(units), "topic_segments": len(segments), "chunks": len(chunks), "proposals": len(raw),
                 "rejected_by_code": rejected, "judged": len(verdicts), "seconds": round(time.perf_counter() - t0, 1),
-                "prompt_injection_detected": vmap.prompt_injection_detected}
+                "prompt_injection_detected": vmap.prompt_injection_detected, "visual_check": visual}
     asset.status = "analyzed"
     s.commit()
     note("concluído", 1.0)

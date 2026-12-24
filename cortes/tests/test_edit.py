@@ -94,6 +94,11 @@ def test_render_synthetic_clip_end_to_end(tmp_path):
     wide = {"fps": 8.0, "face_coverage": 0.0,   # plano muito aberto: rostos minúsculos não são "inserção"
             "samples": [Sample(t=i / 8, faces=[], shot=0, tiny_faces=2) for i in range(32)]}
     assert qa.check(out, edl.duration, wide, {"ends_with_sentence": True}, 3)["warnings"] == []
+    archive = {"fps": 8.0, "face_coverage": 1.0,  # imagem de arquivo 4:3 COM gente: o alerta vem das barras
+               "samples": [Sample(t=i / 8, faces=[Face(0.4, 0.3, 0.1, 0.2, 0.9)], shot=0, boxed=True)
+                           for i in range(32)]}
+    rep = qa.check(out, edl.duration, archive, {"ends_with_sentence": True}, 3)
+    assert len(rep["warnings"]) == 1 and "barras pretas" in rep["warnings"][0] and rep["longest_boxed_s"] >= 3.9
 
 
 def test_render_info_is_json_safe_with_numpy_values():

@@ -2,8 +2,12 @@
 
 Layouts:
 - single: recorte vertical seguindo um rosto (ou o par, se os dois cabem no recorte);
-- split: tela dividida (pessoa A em cima, B embaixo) quando os dois falam alternando rápido;
-- fit: sem rosto, o quadro inteiro no meio sobre um fundo desfocado do próprio vídeo.
+- split: tela dividida (pessoa A em cima, B embaixo) quando os dois falam alternando rápido, ou no plano aberto
+  com duas pessoas distantes e rostos pequenos (aí a boca tem poucos pixels e o falante não é confiável: mostrar
+  os dois é mais seguro que apostar num); cada metade aproxima conforme o tamanho do rosto;
+- grupo: plano muito aberto (rostos < 3% da largura, sem faixa estável) com ≥ 2 pessoas detectadas e juntas o
+  bastante para caber num recorte vertical: recorte fixo no grupo;
+- fit: sem ninguém (ou grupo que não cabe), o quadro inteiro no meio sobre um fundo desfocado do próprio vídeo.
 Regras de edição (R4): troca de falante é corte seco (não panorâmica), tomada mínima de 1,5 s, não troca
 por interjeições curtas (o novo falante precisa durar ≥ 0,8 s), zona morta para a câmera não "nadar".
 """
@@ -17,6 +21,9 @@ MIN_SHOT_S = 1.5
 MIN_NEW_SPEAKER_S = 0.8
 DEAD_ZONE = 0.035      # fração da largura do quadro
 EMA = 0.22             # suavização por amostra (8 amostras/s)
+SMALL_FACE_W = 0.06    # rosto menor que isso (fração da largura) = plano aberto
+SPLIT_FACE_H = 0.20    # altura de rosto desejada em cada metade do split (fração da altura do recorte)
+SPLIT_MAX_ZOOM = 1.8   # mais que isso a imagem amplia demais (1080p -> ~2x por metade)
 
 
 @dataclass
@@ -58,7 +65,12 @@ def plan(samples: list[Sample], src_w: int, src_h: int, mode: str = "auto") -> l
         main_tracks = [tr for tr, n in sorted(counts.items(), key=lambda x: -x[1]) if n >= max(2, 0.3 * len(ss))]
         if not main_tracks:
             seg_id += 1
-            keys += [Key(t=smp.t, layout="fit", segment=seg_id) for smp in ss]
+            grp = _tiny_group(ss, crop_w_norm)
+            if grp:
+                gx, gy, gz = grp
+                keys += [Key(t=smp.t, layout="single", cx=gx, cy=gy, zoom=gz, segment=seg_id) for smp in ss]
+            else:
+                keys += [Key(t=smp.t, layout="fit", segment=seg_id) for smp in ss]
             continue
         if len(main_tracks) == 1:
             seg_id += 1
@@ -79,10 +91,14 @@ def plan(samples: list[Sample], src_w: int, src_h: int, mode: str = "auto") -> l
         share_a = talk_a / max(1e-6, sum(d for _, d in turns))
         # alternância rápida de verdade: turnos (já sem interjeições curtas) trocando > 2,5 vezes a cada 10 s
         rapid = switches / dur * 10 > 2.5 and 0.25 <= share_a <= 0.75
-        if mode == "split" or (mode == "auto" and rapid):
+        ws = sorted(f.w for smp in ss for f in smp.faces if f.track in (a, b))
+        wide = ws[len(ws) // 2] < SMALL_FACE_W
+        if mode == "split" or (mode == "auto" and (rapid or wide)):
             seg_id += 1
             top, bottom = (a, b) if cxa <= cxb else (b, a)  # quem está à esquerda vai em cima
-            keys += _split(ss, top, bottom, seg_id)
+            hs = sorted(f.h for smp in ss for f in smp.faces if f.track in (a, b))
+            zoom = min(SPLIT_MAX_ZOOM, max(1.0, SPLIT_FACE_H * 0.82 / max(hs[len(hs) // 2], 1e-3)))
+            keys += _split(ss, top, bottom, seg_id, zoom)
             continue
         # segue o falante com histerese
         cur, since, cand, cand_since = None, ss[0].t, None, None
@@ -107,6 +123,40 @@ def plan(samples: list[Sample], src_w: int, src_h: int, mode: str = "auto") -> l
                 keys += _follow(gs, tr, seg_id, crop_w_norm)
     keys.sort(key=lambda k: k.t)
     return keys
+
+
+GROUP_MARGIN = 0.03     # folga de cada lado do grupo (fração da largura)
+GROUP_MAX_ZOOM = 1.4
+
+
+def _median(xs: list[float]) -> float:
+    xs = sorted(xs)
+    return xs[len(xs) // 2]
+
+
+def _tiny_group(ss: list[Sample], crop_w_norm: float) -> tuple[float, float, float] | None:
+    """Plano muito aberto: (cx, cy, zoom) de um recorte fixo que contém todo mundo, ou None se não cabe.
+
+    Usa todos os rostos do plano (minúsculos e os que não viraram faixa estável): quem é detectado só de vez em
+    quando também conta. Percentis 10/90 nas bordas, para uma detecção falsa isolada não alargar o grupo."""
+    boxes, with_two = [], 0
+    for smp in ss:
+        bs = list(smp.tiny) + [(f.x, f.y, f.w, f.h) for f in smp.faces]
+        boxes += bs
+        with_two += len(bs) >= 2
+    # com 1 rosto só não dá para saber se há mais alguém que o detector não pegou (perfil, longe): recortar nele
+    # pode mostrar quem ouve em vez de quem fala. Só recorta com ≥ 2 pessoas vistas na maioria das amostras.
+    if with_two < 0.5 * len(ss) or not boxes:
+        return None
+    lefts = sorted(b[0] for b in boxes)
+    rights = sorted(b[0] + b[2] for b in boxes)
+    left, right = lefts[int(0.1 * (len(lefts) - 1))], rights[int(0.9 * (len(rights) - 1))]
+    cy = _median([b[1] + b[3] / 2 for b in boxes])
+    need = right - left + 2 * GROUP_MARGIN
+    if need > crop_w_norm:
+        return None
+    zoom = min(GROUP_MAX_ZOOM, max(1.0, crop_w_norm / need))
+    return round((left + right) / 2, 4), round(cy, 4), round(zoom, 3)
 
 
 def _turns(ss: list[Sample], tracks: tuple[int, int]) -> list[tuple[int, float]]:
@@ -201,7 +251,7 @@ def _follow(ss: list[Sample], target, seg_id: int, crop_w_norm: float) -> list[K
     return out
 
 
-def _split(ss: list[Sample], top: int, bottom: int, seg_id: int) -> list[Key]:
+def _split(ss: list[Sample], top: int, bottom: int, seg_id: int, zoom: float = 1.0) -> list[Key]:
     out, la, lb = [], (0.3, 0.45), (0.7, 0.45)
     ca, cb = None, None
     for smp in ss:
@@ -211,7 +261,7 @@ def _split(ss: list[Sample], top: int, bottom: int, seg_id: int) -> list[Key]:
         ca = la if ca is None else (ca[0] + EMA * (la[0] - ca[0]), ca[1] + EMA * (la[1] - ca[1]))
         cb = lb if cb is None else (cb[0] + EMA * (lb[0] - cb[0]), cb[1] + EMA * (lb[1] - cb[1]))
         out.append(Key(t=smp.t, layout="split", cx=round(ca[0], 4), cy=round(ca[1], 4), cx2=round(cb[0], 4),
-                       cy2=round(cb[1], 4), track=top, track2=bottom, segment=seg_id))
+                       cy2=round(cb[1], 4), zoom=round(zoom, 3), track=top, track2=bottom, segment=seg_id))
     return out
 
 

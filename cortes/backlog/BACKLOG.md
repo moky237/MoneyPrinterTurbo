@@ -136,11 +136,27 @@ Hoje assuntos são termos; juntar variações ("Milei", "Javier Milei") com embe
 - **SEL-07** Contexto para quem nunca viu o original — `done` P1 (`context_note`, hook, critério "autossuficiente" na
   rubrica e na avaliação). Medir com espectadores reais: ANL.
 - **SEL-08** Calibração da rubrica e dos limiares — `todo` P1 (precisa de publicações; ANL-04).
+- **SEL-09** Bordas determinísticas — `done` P1. Marcador de discurso no começo ("E", "Então", "Só que") é cortado;
+  busca perto da escolha da IA mexe só na borda com problema, mantém ≥ 50% do trecho e ≤ 50% de material novo.
+  Real: o corte da menstruação ganhou fim em final de frase sem perder a pergunta de abertura (avaliador 85 → 100).
+- **SEL-10** Seleção evita trechos sem ninguém em cena — `done` P0. Varredura do vídeo inteiro a 2 qps (YuNet, em
+  cache por sha256; 120 s num vídeo de 13 min, VP9 na CPU); trechos ≥ 3 s sem gente viram restrição no prompt e no
+  código (proposta e ajuste do avaliador); proposta que encosta é encurtada ou rejeitada. Real: a IA propôs de novo
+  o trecho com a animação do curta e o código cortou fora. Desliga sozinho em vídeo de formato sem rosto (< 15%).
+  Mesma varredura pega **inserção em outro formato** (barras pretas laterais ou em cima/embaixo): real, um trecho de
+  arquivo 4:3 de outro programa, com criança em cena (109–139 s), que o detector de rosto não pegava. Desliga se a
+  fonte inteira tem barras. Limite: terceiros com rosto no MESMO formato (ex.: reportagem 16:9) ainda passam;
+  "sem rosto" pode ser B-roll próprio (aí a revisão humana libera).
 
 ## Épico EDT — Produção (Fase 4)
 - **EDT-01** Análise de vídeo + troca de plano — `done` P0 (histograma + diferença de pixels, calibrado em vídeo real).
 - **EDT-02** Rosto + rastreamento + câmera suavizada — `done` P0.
 - **EDT-03** Falante ativo e layouts single/split/fit — `done` P1 (heurística de boca; diarização de áudio: TRX-05).
+  Plano aberto: faixas por distância (rosto pequeno não fragmenta mais: 38 → 12 faixas num corte real), split com
+  zoom até 1,8× quando os dois rostos são pequenos, recorte de grupo no plano muito aberto só com ≥ 2 pessoas vistas.
+  Limite: plano muito aberto com alguém de perfil (não detectado) continua em fit. Possível melhora: detectar em
+  960 px só nesses planos (EDT-08).
+- **EDT-08** Detecção multiescala no plano muito aberto — `todo` P2 (rosto < 3% da largura, de perfil, some a 640 px).
 - **EDT-04** Áudio: loudnorm 2 passos −14 LUFS, pausas removidas — `done` P1. Denoise: `todo` P2.
 - **EDT-05** Legendas ASS por palavra, destaque, área segura, hook e crédito — `done` P0. Presets por canal: `todo` P1.
 - **EDT-06** Render 1080×1920 NVENC (libx264 reserva) — `done` P0.

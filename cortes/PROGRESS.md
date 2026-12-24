@@ -14,6 +14,41 @@ Dependências fixadas em `requirements.txt` (atenção: `imageio-ffmpeg==0.6.0`,
 Painel: `.venv/Scripts/python.exe -m cortes.cli panel` → http://127.0.0.1:8765 (só local).
 Demo: `ingest` → `transcribe` → `analyze` → `render` (ver "Demo ponta a ponta" abaixo).
 
+## 2026-12-24 — Sessão 3 (seleção evita inserções de terceiros; bordas; plano aberto)
+
+### Feito
+- **SEL-10 — seleção evita inserções.** Varredura do vídeo inteiro a 2 qps (YuNet + barras pretas), em cache por
+  sha256 (`E:/cortes-data/vision/`). Trechos ≥ 3 s **sem ninguém em cena** ou **em outro formato** (barras pretas:
+  imagem de arquivo 4:3, cinema) viram aviso no prompt e trava no código (proposta e ajuste do avaliador; tolerância
+  de 1 s somada). Vídeo real: 7 trechos sem gente (vinheta, livro com ilustração de terceira, animação do curta,
+  créditos) e 1 com barras (109,5–139,5 s: trecho de outro programa, com criança, que o detector de rosto não pegava).
+  Conferido quadro a quadro: nenhum falso positivo.
+- **SEL-09 — bordas.** Marcador de discurso inicial cortado ("E você…" → "você…"; "É" verbo não); a borda com
+  problema é procurada em ±2 unidades, a outra fica; ≥ 50% do trecho mantido e ≤ 50% novo.
+- **Câmera no plano aberto (EDT-03).** Faixas por distância (38 → 12 num corte real), split com zoom até 1,8× com dois
+  rostos pequenos, recorte de grupo só com ≥ 2 pessoas vistas. Fit sobra só no plano muito aberto com alguém de perfil.
+- **Bug de áudio anterior encontrado e corrigido:** a última palavra com duração ~0 no whisper era engolida (medido:
+  "mar." com 0,018 s). Render agora tem respiro (0,05/0,30 s) limitado pelas palavras vizinhas fora do corte.
+- **Revisão independente** (subagente): nenhum caminho deixava trecho proibido passar; 7 problemas de borda, todos
+  corrigidos com teste (o principal: palavras do 2º passo filtradas só por tempo perdiam a 1ª/última palavra — agora
+  ancoradas pelo texto). Testes: **134 passed**.
+
+### Rodada real (mesmo vídeo CC BY da TV Brasil)
+- Análise 4 (antes das barras): a IA **ignorou o aviso** e propôs de novo o trecho da animação; o código encurtou.
+- Análise 5 (final): varredura 96,6 s; seleção 118 s no total; 3 chamadas Gemini (3.7-flash recusou por cota,
+  3.5-flash-lite e 3.1-flash-lite responderam; nenhum uso do `gemini-3.5-flash` da produção). Proposta sobre o
+  trecho de arquivo **rejeitada pelo código** ("30s em outro formato (barras pretas)").
+- Render dos 5 selecionados (cortes 19–23): **QA 100 nos cinco, sem alerta**, h264_nvenc, −14,0 a −14,1 LUFS,
+  pico −0,9 a −1,4 dBTP, 54–95 MB, 101–196 s por corte (refino medium 50–105 s), pico de memória 2,4 GB.
+  `E:/cortes-data` 1,4 GB; livres C: 22,9 GB, E: 20,2 GB.
+- Cortes antigos (8–11, 13–17) continuam renderizados no banco; o 14 contém o trecho de arquivo e o 11 a animação:
+  **não aprovar** (o painel mostra o alerta do QA no 11; no 14 o alerta só existe para renders novos).
+
+### Limites honestos
+- Terceiros com rosto no MESMO formato (ex.: reportagem 16:9 inserida) ainda passam; a revisão humana continua.
+- Plano muito aberto com pessoa de perfil não detectada: fit (EDT-08 propõe detecção em 960 px nesses planos).
+- O corte 19 foi escolha da IA começando em "É, eu apresente isso…" (depende do contexto); o avaliador deu 85.
+
 ## 2026-12-24 — Sessão 2 (Fase 2 concluída no código, Fases 3 e 4, painel, radar autônomo)
 
 ### Feito

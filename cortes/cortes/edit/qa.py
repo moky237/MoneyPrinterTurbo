@@ -69,6 +69,14 @@ def check(path: Path, expected_s: float, vision: dict, signals: dict, captions_c
         has_people = bool(smp.faces) or getattr(smp, "tiny_faces", 0) > 0   # plano aberto tem gente, só pequena
         run = 0.0 if has_people else run + step
         longest = max(longest, run)
+    brun = blongest = 0.0
+    for smp in vision.get("samples") or []:
+        brun = brun + step if getattr(smp, "boxed", False) else 0.0
+        blongest = max(blongest, brun)
+    if blongest >= FACELESS_INSERT_S:
+        warnings.append(f"trecho de {blongest:.1f}s em outro formato (barras pretas): possível imagem de arquivo "
+                        "ou de outro programa; conferir a licença antes de publicar")
+        pen(5, f"trecho de {blongest:.1f}s com barras pretas (conferir direitos)")
     if longest >= FACELESS_INSERT_S:
         warnings.append(f"trecho de {longest:.1f}s sem rosto: possível material de terceiros embutido "
                         "(filme, trailer, reportagem); conferir a licença antes de publicar")
@@ -82,6 +90,6 @@ def check(path: Path, expected_s: float, vision: dict, signals: dict, captions_c
     if captions_count == 0:
         pen(20, "sem legendas")
     return {"quality_score": round(max(0.0, score), 1), "issues": issues, "warnings": warnings,
-            "longest_faceless_s": round(longest, 2), "measured": m,
+            "longest_faceless_s": round(longest, 2), "longest_boxed_s": round(blongest, 2), "measured": m,
             "file": {"width": info.width, "height": info.height, "duration_s": info.duration_s, "fps": info.fps,
                      "vcodec": info.vcodec, "acodec": info.acodec, "size_mb": round(path.stat().st_size / 2**20, 2)}}

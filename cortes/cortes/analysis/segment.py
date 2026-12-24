@@ -85,20 +85,52 @@ HOOK_HINTS = ("voce sabia", "o segredo", "ninguem", "nunca", "a verdade", "o pro
 LAUGH = re.compile(r"\b(risos|risadas|haha+|kkk+|rs+)\b|\[(risos|laughs?)\]", re.I)
 
 
-def clip_signals(units: list[Unit], first: int, last: int) -> dict:
+END_SENTENCE = re.compile(r"[.!?…][\"'”»)]*$")
+
+
+def starts_with_context_word(text: str) -> bool:
+    raw = text.strip().split()[:1]
+    if not raw:
+        return False
+    if raw[0].strip("\"'“‘(«,.;:!?…").lower() == "é":   # verbo "é", não o conectivo "e" (o acento conta)
+        return False
+    first = normalize(raw[0]).split()[:1]
+    return bool(first) and first[0] in CONTEXT_STARTERS
+
+
+def ends_with_sentence(text: str) -> bool:
+    return bool(END_SENTENCE.search(text.strip()))
+
+
+def clip_signals(units: list[Unit], first: int, last: int, words: list | None = None) -> dict:
+    """Sinais do trecho. Com `words` (palavras com tempo), pula o marcador de discurso inicial (SEL-09):
+    o corte passa a começar na palavra seguinte, e início/duração/texto refletem isso."""
+    from .boundaries import lead_trim, trimmed_start
     sel = units[first:last + 1]
     text = " ".join(u.text for u in sel)
-    words = text.split()
-    dur = max(0.01, sel[-1].end - sel[0].start)
-    speech = sum(u.duration for u in sel)
-    first_words = normalize(sel[0].text).split()[:2]
-    head = normalize(" ".join(u.text for u in sel[:2]))
+    tokens_ = text.split()
+    lead = 0
+    start, end = sel[0].start, sel[-1].end
+    if words is not None:
+        # só dentro da 1ª unidade: o corte continua começando nela (first_unit) e o texto do juiz fica coerente
+        lead = lead_trim([w.w for w in words[sel[0].w0:sel[0].w1 + 1]])
+        if lead:
+            start = trimmed_start(words, sel[0].w0, lead)
+            tokens_ = [w.w for w in words[sel[0].w0 + lead:sel[-1].w1 + 1]]
+            text = " ".join(tokens_)
+    dur = max(0.01, end - start)
+    speech = sum(u.duration for u in sel) - (start - sel[0].start)
+    head = normalize(" ".join(" ".join(u.text for u in sel[:2]).split()[lead:]))
     return {
+        "start": round(start, 3),
+        "end": round(end, 3),
+        "lead_trim_words": lead,
+        "text": text,
         "duration": round(dur, 2),
-        "words_per_s": round(len(words) / dur, 2),
-        "speech_ratio": round(min(1.0, speech / dur), 3),
-        "starts_with_context_word": bool(first_words) and first_words[0] in CONTEXT_STARTERS,
-        "ends_with_sentence": bool(re.search(r"[.!?…][\"'”»)]*$", sel[-1].text.strip())),
+        "words_per_s": round(len(tokens_) / dur, 2),
+        "speech_ratio": round(min(1.0, max(0.0, speech) / dur), 3),
+        "starts_with_context_word": starts_with_context_word(text),
+        "ends_with_sentence": ends_with_sentence(sel[-1].text),
         "hook_words": sum(1 for h in HOOK_HINTS if h in head),
         "questions": text.count("?"),
         "exclamations": text.count("!"),

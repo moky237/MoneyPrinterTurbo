@@ -51,7 +51,7 @@ def compose(img: np.ndarray, k: Key) -> np.ndarray:
         ch = H / max(1.0, k.zoom)
         return _crop_resize(img, k.cx, k.cy, ch * 9 / 16, ch, OUT_W, OUT_H)
     if k.layout == "split":
-        ch = H * 0.82
+        ch = H * 0.82 / max(1.0, k.zoom)   # plano aberto: aproxima cada pessoa (zoom vem da câmera)
         cw = ch * 9 / 8            # cada metade é 1080x960 (9:8)
         top = _crop_resize(img, k.cx, k.cy, cw, ch, OUT_W, OUT_H // 2, face_pos=0.45)
         bot = _crop_resize(img, k.cx2, k.cy2, cw, ch, OUT_W, OUT_H // 2, face_pos=0.45)

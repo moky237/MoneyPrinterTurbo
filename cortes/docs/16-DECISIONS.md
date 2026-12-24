@@ -151,3 +151,18 @@ grade de quadros. Loudnorm em 2 passos (−14 LUFS, −1,5 dBTP). Legendas ASS p
 segura. Render: ffmpeg decodifica → OpenCV compõe → ffmpeg codifica com NVENC (libx264 se não houver).
 **Hardware:** CPU para Whisper e visão; a GTX 1050 Ti só codifica. Quando a GTX 1070 for instalada: NVENC igual;
 Whisper na GPU depende de cuBLAS/cuDNN (TRX-03), que exigem autorização e espaço em disco.
+
+## ADR-019 — Seleção evita trechos sem ninguém em cena; bordas corrigidas pelo código (2026-12-24)
+**Contexto:** o corte 11 da demo levou 8,5 s da animação do curta comentado. A IA só lê a transcrição e não vê a
+imagem; o QA só alertava depois do render. Dois cortes começavam com "E"/"Então" e um terminava no meio da frase.
+**Decisão:** antes da seleção, o vídeo inteiro é amostrado a 2 qps com o mesmo detector do render; trechos ≥ 3 s sem
+ninguém em cena viram (a) aviso no prompt de propostas, fora do bloco não confiável porque vem do código, e (b) trava
+no código: nenhum corte, nem o ajustado pelo avaliador, contém ≥ 1 s deles. A trava é do código, não do prompt (na
+rodada real a IA ignorou o aviso). Marcador de discurso inicial é cortado; a borda com problema é procurada em ±2
+unidades, a outra fica (é escolha editorial: ex. a pergunta que abre o tema). Desligado em vídeo com < 50% de gente
+em cena (tela, slides), registrado em `analysis.stats.visual_check`. A mesma varredura marca trechos ≥ 3 s com
+barras pretas (imagem de arquivo 4:3, cinema), porque inserção de terceiros COM gente passava (caso real). Barras em
+mais de 50% do vídeo = formato da fonte, não inserção. Render com respiro de 0,05 s/0,30 s em volta das palavras,
+limitado pelas palavras vizinhas que ficaram fora (a última palavra com duração ~0 do whisper era engolida).
+**Regra do projeto, não exigência oficial:** "sem rosto" é só indício de material de terceiros; a decisão de
+direitos continua com a licença (ADR-013) e a revisão humana. O QA do render mantém o alerta.
