@@ -145,8 +145,15 @@ Hoje assuntos são termos; juntar variações ("Milei", "Javier Milei") com embe
   o trecho com a animação do curta e o código cortou fora. Desliga sozinho em vídeo de formato sem rosto (< 15%).
   Mesma varredura pega **inserção em outro formato** (barras pretas laterais ou em cima/embaixo): real, um trecho de
   arquivo 4:3 de outro programa, com criança em cena (109–139 s), que o detector de rosto não pegava. Desliga se a
-  fonte inteira tem barras. Limite: terceiros com rosto no MESMO formato (ex.: reportagem 16:9) ainda passam;
-  "sem rosto" pode ser B-roll próprio (aí a revisão humana libera).
+  fonte inteira tem barras. Terceiros com rosto no MESMO formato: SEL-11. "Sem rosto" pode ser B-roll próprio
+  (aí a revisão humana libera).
+- **SEL-11** Terceiros com rosto no mesmo formato — `done` P1. A mesma varredura tira a identidade de cada rosto de
+  frente (SFace, OpenCV Zoo, Apache-2.0, 38,7 MB, CPU; só compara rostos do próprio vídeo, não identifica ninguém)
+  e uma assinatura de cores do cenário sem as pessoas. Elenco = quem aparece ≥ 15 s espalhado por ≥ 2 min. Trecho
+  ≥ 3 s com gente, sem o elenco, num cenário onde o elenco nunca aparece → bloqueado (prompt + código) e alerta no
+  QA do render. Real: no vídeo original, 0 falso alarme em 13 min; numa cópia de teste com o arquivo de outro
+  programa recortado em tela cheia (sem barras), as barras não pegam nada e a nova checagem marca 109,5–140,0 s
+  (a inserção é 109,5–139,5). Custo: varredura 97 → 129 s. Sem o modelo, fica "indisponível" e as outras seguem.
 
 ## Épico EDT — Produção (Fase 4)
 - **EDT-01** Análise de vídeo + troca de plano — `done` P0 (histograma + diferença de pixels, calibrado em vídeo real).

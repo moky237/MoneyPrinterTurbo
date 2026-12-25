@@ -94,6 +94,7 @@ class FaceDetector:
         self.size = None
         self.last_tiny = 0
         self.last_tiny_boxes: list[tuple[float, float, float, float]] = []
+        self.last_rows: list[np.ndarray] = []   # saída crua do YuNet de cada rosto enquadrável (para a identidade)
 
     def __call__(self, img: np.ndarray) -> list[Face]:
         h, w = img.shape[:2]
@@ -104,6 +105,7 @@ class FaceDetector:
         faces = []
         self.last_tiny = 0
         self.last_tiny_boxes = []
+        self.last_rows = []
         for r in (res if res is not None else []):
             x, y, fw, fh = r[:4]
             if fw < w * 0.03:  # rosto minúsculo (plateia, plano muito aberto): não segue, mas conta como gente
@@ -116,6 +118,7 @@ class FaceDetector:
             mouth = (min(mx1, mx2) - 0.15 * mw, min(my1, my2) - 0.25 * mw, mw * 1.3, mw * 0.9)
             faces.append(Face(x / w, y / h, fw / w, fh / h, float(r[14]),
                               (mouth[0] / w, mouth[1] / h, mouth[2] / w, mouth[3] / h)))
+            self.last_rows.append(r)
         return faces
 
 
@@ -315,37 +318,252 @@ def assign_tracks(faces: list[Face], active: dict[int, tuple[Face, float]], t: f
 
 # --------------------------------------------------------------------------- presença de gente no vídeo inteiro
 SCAN_FPS = 2.0
-SCAN_VERSION = "people-v2"   # v2: + barras pretas (inserção em outro formato)
+SCAN_VERSION = "people-v3"   # v2: + barras pretas; v3: + identidade dos rostos e assinatura do cenário
+SFACE = ROOT / "assets" / "models" / "face_recognition_sface_2021dec.onnx"   # OpenCV Zoo, Apache-2.0, 38,7 MB
+ID_MIN_W = 0.05     # largura mínima (fração do quadro) para tirar identidade: 32 px a 640; menor que isso é ruído
+ID_MIN_SCORE = 0.8  # confiança mínima do YuNet para a identidade
+ID_MIN_EYES = 0.28  # distância entre os olhos / largura do rosto: abaixo disso é perfil ou nuca (vetor vira lixo)
+ID_MAX_NOSE = 0.35  # nariz deslocado do meio dos olhos (fração da distância entre olhos): acima, rosto virado
+SCENE_HS = (16, 4)  # matiz x saturação dos pixels coloridos
+SCENE_GRAY = 8      # faixas de brilho dos pixels sem cor (paredes brancas/cinza)
+SCENE_DARK = 40     # pixels mais escuros que isso não contam (barras pretas, sombras: não descrevem o lugar)
 
 
-def scan_people(path: str, duration: float, cache_dir: Path | None = None, cache_key: str | None = None,
-                fps: float = SCAN_FPS) -> list[tuple[float, int, int]]:
-    """Amostra o vídeo inteiro (fps baixo) e devolve [(t, pessoas em cena, barras 0/1)] em segundos ABSOLUTOS.
+@dataclass
+class Scan:
+    """Varredura do vídeo inteiro. `samples`: [(t, pessoas, barras)]; `faces`: [(índice da amostra, x, y, w, h)]
+    dos rostos com identidade, alinhados com as linhas de `emb` (128 floats normalizados, SFace); `scene`: uma
+    assinatura de cor do cenário por amostra (histograma H-S sem as pessoas). `identity` = False se o modelo de
+    identidade não estava disponível (a checagem de terceiros com rosto fica indisponível, as outras seguem)."""
+    samples: list[tuple]
+    faces: list[tuple] = field(default_factory=list)
+    emb: np.ndarray = field(default_factory=lambda: np.zeros((0, 128), np.float32))
+    scene: np.ndarray = field(default_factory=lambda: np.zeros((0, SCENE_HS[0] * SCENE_HS[1] + SCENE_GRAY), np.float32))
+    identity: bool = False
 
-    "Pessoas" conta rostos enquadráveis e rostos minúsculos (plano aberto). Serve à seleção para evitar inserções
-    sem ninguém em cena (filme, trailer, ilustração, reportagem) antes de gastar render. Resultado em cache."""
+
+class FaceEmbedder:
+    """Identidade do rosto (SFace): vetor de 128 números; o mesmo rosto em planos diferentes dá vetores próximos.
+    Só compara rostos DENTRO do mesmo vídeo (quem é recorrente); não identifica ninguém pelo nome."""
+
+    def __init__(self):
+        if not SFACE.is_file():
+            raise FileNotFoundError(f"modelo SFace ausente: {SFACE}")
+        self.rec = cv2.FaceRecognizerSF.create(str(SFACE), "")
+
+    def __call__(self, img: np.ndarray, row: np.ndarray) -> np.ndarray:
+        crop = self.rec.alignCrop(img, row)
+        f = self.rec.feature(crop).flatten().astype(np.float32)
+        return f / (float(np.linalg.norm(f)) + 1e-9)
+
+
+def face_quality_ok(row: np.ndarray, frame_w: int) -> bool:
+    """Rosto de frente e com detecção confiável (pelos pontos do YuNet). Perfil, nuca, desenho e borrão dão vetores
+    de identidade parecidos ENTRE SI: sem este filtro, viram uma "pessoa" que aparece no vídeo todo."""
+    fw = float(row[2])
+    if fw < ID_MIN_W * frame_w or float(row[14]) < ID_MIN_SCORE:
+        return False
+    rex, lex, nx = float(row[4]), float(row[6]), float(row[8])
+    eyes = abs(lex - rex)
+    if eyes < ID_MIN_EYES * fw:
+        return False
+    return abs(nx - (rex + lex) / 2) <= ID_MAX_NOSE * eyes
+
+
+def scene_signature(img: np.ndarray, boxes: list[tuple[float, float, float, float]]) -> np.ndarray:
+    """Cores do quadro SEM as pessoas (rosto alargado + corpo até a base): descreve o lugar, não quem está nele.
+    Pixels coloridos entram por matiz x saturação; os sem cor, por brilho; os muito escuros (barras, sombras) não
+    entram. O mesmo estúdio em ângulos diferentes dá assinaturas parecidas; uma reportagem na praia, não."""
+    h, w = img.shape[:2]
+    mask = np.full((h, w), 255, np.uint8)
+    for x, y, bw, bh in boxes:
+        x0, x1 = int(max(0.0, x - 0.6 * bw) * w), int(min(1.0, x + 1.6 * bw) * w)
+        mask[int(max(0.0, y - 0.3 * bh) * h):, x0:x1] = 0
+    if cv2.countNonZero(mask) < 0.1 * h * w:   # quadro tomado pela pessoa (close): usa o quadro todo
+        mask[:] = 255
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    lit = cv2.inRange(hsv, (0, 0, SCENE_DARK), (180, 255, 255))
+    color = cv2.bitwise_and(mask, cv2.inRange(hsv, (0, 40, SCENE_DARK), (180, 255, 255)))
+    gray = cv2.bitwise_and(cv2.bitwise_and(mask, lit), cv2.bitwise_not(color))
+    hs = cv2.calcHist([hsv], [0, 1], color, list(SCENE_HS), [0, 180, 40, 256]).flatten()
+    gv = cv2.calcHist([hsv], [2], gray, [SCENE_GRAY], [SCENE_DARK, 256]).flatten()
+    v = np.concatenate([hs, gv])
+    return (v / max(1.0, float(v.sum()))).astype(np.float32)
+
+
+def scene_similarity(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Coeficiente de Bhattacharyya entre assinaturas (linhas de a x linhas de b): 1 = mesmas cores, 0 = nada em
+    comum. Não é dominado por uma única cor como a correlação."""
+    return np.sqrt(np.clip(a, 0, None)) @ np.sqrt(np.clip(b, 0, None)).T
+
+
+def scan_video(path: str, duration: float, cache_dir: Path | None = None, cache_key: str | None = None,
+               fps: float = SCAN_FPS) -> Scan:
+    """Amostra o vídeo inteiro (fps baixo) numa passada só: presença de gente, barras pretas, identidade dos rostos
+    e assinatura do cenário. Tempos em segundos ABSOLUTOS. Resultado em cache (JSON + NPZ)."""
     import json
-    cache = (cache_dir / f"{cache_key}.{SCAN_VERSION}.{fps:g}fps.json") if cache_dir and cache_key else None
-    if cache and cache.is_file():
+    base = (cache_dir / f"{cache_key}.{SCAN_VERSION}.{fps:g}fps") if cache_dir and cache_key else None
+    if base and base.with_name(base.name + ".json").is_file() and base.with_name(base.name + ".npz").is_file():
         try:
-            return [(float(t), int(n), int(bx)) for t, n, bx in json.loads(cache.read_text(encoding="utf-8"))["samples"]]
-        except (ValueError, KeyError, TypeError):
+            d = json.loads(base.with_name(base.name + ".json").read_text(encoding="utf-8"))
+            z = np.load(base.with_name(base.name + ".npz"))
+            return Scan([(float(t), int(n), int(bx)) for t, n, bx in d["samples"]],
+                        [tuple(f) for f in d["faces"]], z["emb"].astype(np.float32),
+                        z["scene"].astype(np.float32), bool(d["identity"]))
+        except (ValueError, KeyError, TypeError, OSError):
             pass  # cache corrompido: refaz
     det = FaceDetector()
-    out = []
+    try:
+        emb_model = FaceEmbedder()
+    except Exception:   # sem o modelo de identidade: o resto da varredura segue
+        emb_model = None
+    out, faces, embs, scenes = [], [], [], []
     for t, img in iter_frames(path, 0.0, duration, fps=fps):
-        faces = det(img)
-        out.append((round(t, 3), len(faces) + det.last_tiny, int(is_boxed(img))))
+        found = det(img)
+        i = len(out)
+        out.append((round(t, 3), len(found) + det.last_tiny, int(is_boxed(img))))
+        boxes = [(f.x, f.y, f.w, f.h) for f in found] + list(det.last_tiny_boxes)
+        scenes.append(scene_signature(img, boxes))
+        if emb_model is not None:
+            for f, row in zip(found, det.last_rows):
+                if face_quality_ok(row, img.shape[1]):
+                    faces.append((i, *(round(float(v), 4) for v in (f.x, f.y, f.w, f.h))))
+                    embs.append(emb_model(img, row))
     expected = int(duration * fps)
     if len(out) < 0.9 * expected - 2:
         # ffmpeg falhou ou parou no meio: não grava (o cache desligaria a checagem para sempre neste arquivo)
         raise RuntimeError(f"varredura incompleta: {len(out)} de ~{expected} amostras")
-    if cache:
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cache.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"version": SCAN_VERSION, "fps": fps, "samples": out}), encoding="utf-8")
-        tmp.replace(cache)
-    return out
+    scan = Scan(out, faces, np.array(embs, np.float32).reshape(-1, 128),
+                np.array(scenes, np.float32).reshape(len(out), -1), emb_model is not None)
+    if base:
+        base.parent.mkdir(parents=True, exist_ok=True)
+        tmpz = base.with_name(base.name + ".tmp.npz")
+        np.savez_compressed(tmpz, emb=scan.emb.astype(np.float16), scene=scan.scene.astype(np.float16))
+        tmpj = base.with_name(base.name + ".tmp.json")
+        tmpj.write_text(json.dumps({"version": SCAN_VERSION, "fps": fps, "identity": scan.identity,
+                                    "samples": out, "faces": faces}), encoding="utf-8")
+        tmpz.replace(base.with_name(base.name + ".npz"))
+        tmpj.replace(base.with_name(base.name + ".json"))   # o JSON por último: sem ele, o cache não vale
+    return scan
+
+
+def scan_people(path: str, duration: float, cache_dir: Path | None = None, cache_key: str | None = None,
+                fps: float = SCAN_FPS) -> list[tuple[float, int, int]]:
+    """[(t, pessoas em cena, barras 0/1)] do vídeo inteiro (ver scan_video)."""
+    return scan_video(path, duration, cache_dir, cache_key, fps).samples
+
+
+# --------------------------------------------------------------------------- terceiros com rosto, mesmo formato
+ID_JOIN = 0.40        # similaridade (cosseno SFace) para juntar um rosto a uma pessoa; o limiar oficial é 0,363
+ID_MERGE = 0.45       # duas "pessoas" com centros acima disso são a mesma (luz/ângulo diferentes)
+CAST_MIN_S = 15.0     # elenco: aparece pelo menos 15 s no vídeo...
+CAST_SPREAD_S = 120.0  # ...espalhado por pelo menos 2 min (ou 30% de um vídeo curto). Inserção é compacta.
+# semelhança (Bhattacharyya) do cenário com algum quadro do elenco a partir da qual é "o mesmo lugar". Medido no vídeo
+# real (2026-12-24): quadros do estúdio com gente não reconhecida 0,82-0,90 (573 amostras; 1 desenho isolado 0,32);
+# reportagem de outro programa 0,31-0,72 (40-47 amostras). Limiar no meio do vão.
+SCENE_FAMILIAR = 0.75
+GAP_S = 2.0           # buracos de até 2 s (sem rosto, ou rosto no cenário do elenco) não partem um trecho
+
+
+def cluster_faces(emb: np.ndarray) -> np.ndarray:
+    """Agrupa os rostos por pessoa (dentro do vídeo). Devolve um rótulo por linha de `emb`."""
+    n = len(emb)
+    labels = np.full(n, -1, int)
+    sums: list[np.ndarray] = []
+    for i in range(n):
+        if sums:
+            cents = np.array([v / (np.linalg.norm(v) + 1e-9) for v in sums])
+            sims = cents @ emb[i]
+            j = int(np.argmax(sims))
+            if sims[j] >= ID_JOIN:
+                labels[i] = j
+                sums[j] = sums[j] + emb[i]
+                continue
+        labels[i] = len(sums)
+        sums.append(emb[i].copy())
+    while len(sums) > 1:   # junta grupos que são a mesma pessoa
+        cents = np.array([v / (np.linalg.norm(v) + 1e-9) for v in sums])
+        sim = cents @ cents.T
+        np.fill_diagonal(sim, -1)
+        a, b = np.unravel_index(int(np.argmax(sim)), sim.shape)
+        if sim[a, b] < ID_MERGE:
+            break
+        a, b = min(a, b), max(a, b)
+        sums[a] = sums[a] + sums[b]
+        sums.pop(b)
+        labels[labels == b] = a
+        labels[labels > b] -= 1
+    return labels
+
+
+def third_party_faces(scan: Scan, duration: float, min_s: float, fps: float = SCAN_FPS) -> dict:
+    """Trechos com gente que NÃO é do elenco recorrente, num cenário onde o elenco nunca aparece (possível material
+    de terceiros no mesmo formato: reportagem, trecho de filme, vídeo de outro canal em tela cheia).
+
+    Elenco = pessoa que aparece >= CAST_MIN_S espalhada por >= CAST_SPREAD_S. Uma amostra é "de fora" quando tem
+    rosto identificável, nenhum do elenco, e o cenário (sem as pessoas) não se parece com nenhum quadro do elenco.
+    Os dois sinais juntos evitam falso alarme com o elenco de perfil (identidade ruim, mas mesmo estúdio) e com
+    gente de fora no próprio cenário (plateia, equipe). Devolve spans e o porquê."""
+    info = {"status": "indisponível (modelo de identidade ausente)", "spans": []}
+    if not scan.identity:
+        return info
+    if not scan.faces:
+        return {**info, "status": "sem rostos identificáveis"}
+    labels = cluster_faces(scan.emb)
+    times = np.array([scan.samples[f[0]][0] for f in scan.faces])
+    spread_need = min(CAST_SPREAD_S, 0.3 * duration)
+    people, cast = [], set()
+    for lab in sorted(set(labels.tolist())):
+        idx = np.where(labels == lab)[0]
+        screen = len({scan.faces[i][0] for i in idx}) / fps
+        first, last = float(times[idx].min()), float(times[idx].max())
+        is_cast = screen >= CAST_MIN_S and last - first >= spread_need
+        if is_cast:
+            cast.add(lab)
+        if screen >= 2.0:
+            people.append({"id": lab, "screen_s": round(screen, 1), "first": round(first, 1),
+                           "last": round(last, 1), "cast": is_cast})
+    if not cast:
+        return {**info, "status": "desligado (sem elenco recorrente)", "people": people}
+    by_sample: dict[int, list[int]] = {}
+    for f, lab in zip(scan.faces, labels):
+        by_sample.setdefault(f[0], []).append(int(lab))
+    cast_samples = sorted(i for i, labs in by_sample.items() if any(lb in cast for lb in labs))
+    cast_set = set(cast_samples)
+    # a identidade diz só se o ELENCO está em cena; qualquer rosto detectado (de perfil, pequeno) conta como gente
+    cand = [i for i, smp in enumerate(scan.samples) if smp[1] > 0 and i not in cast_set]
+    fam: dict[int, float] = {}
+    if cand:
+        sims = scene_similarity(scan.scene[cand], scan.scene[cast_samples])
+        fam = {i: float(v) for i, v in zip(cand, sims.max(axis=1))}
+    # estado por amostra: 1 = gente, sem o elenco, num cenário onde o elenco nunca aparece; -1 = elenco em cena;
+    # 0 = neutro (ninguém; ou gente no cenário do elenco; ou barras pretas, que a checagem de barras já bloqueia)
+    state = []
+    for i, smp in enumerate(scan.samples):
+        if len(smp) > 2 and smp[2]:
+            state.append(0)
+        elif i in cast_set:
+            state.append(-1)
+        elif i in fam and fam[i] < SCENE_FAMILIAR:
+            state.append(1)
+        else:
+            state.append(0)
+    spans, start, last_on = [], None, None
+    step = 1.0 / fps
+    for (t, *_), st in zip(scan.samples, state):
+        if st == 1:
+            if start is None:
+                start = t
+            last_on = t
+        elif start is not None and (st == -1 or t - last_on > GAP_S):
+            if last_on + step - start >= min_s:
+                spans.append((round(start, 2), round(last_on + step, 2)))
+            start = None
+    if start is not None and last_on + step - start >= min_s:
+        spans.append((round(start, 2), round(last_on + step, 2)))
+    return {"status": "ativo", "spans": spans, "people": people, "cast": len(cast),
+            "outsider_samples": sum(1 for x in state if x == 1),
+            "familiarity": {round(scan.samples[i][0], 1): round(v, 2) for i, v in sorted(fam.items())}}
 
 
 def faceless_spans(samples: list[tuple], min_s: float, fps: float = SCAN_FPS) -> list[tuple[float, float]]:

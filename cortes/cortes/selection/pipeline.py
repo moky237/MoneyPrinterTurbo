@@ -168,9 +168,10 @@ def _blocked_note(units: list[Unit], spans, a: int, b: int) -> str:
     if not rng:
         return ""
     # vem da análise de imagem feita pelo código (não da transcrição): é restrição, fora do bloco não confiável
-    return ("Trechos SEM NINGUÉM EM CENA ou EM OUTRO FORMATO (barras pretas) detectados na imagem pelo sistema "
-            "(provável inserção de filme, ilustração, vinheta, imagem de arquivo ou reportagem; material "
-            "possivelmente de terceiros). O corte NÃO pode conter: "
+    return ("Trechos SEM NINGUÉM EM CENA, EM OUTRO FORMATO (barras pretas) ou COM GENTE DE FORA DO ELENCO EM OUTRO "
+            "CENÁRIO detectados na imagem pelo sistema (provável inserção de filme, ilustração, vinheta, imagem de "
+            "arquivo, reportagem ou vídeo de outro canal; material possivelmente de terceiros). O corte NÃO pode "
+            "conter: "
             + "; ".join(f"u{x}-u{y} ({fmt_ts(s0)}-{fmt_ts(s1)})" for x, y, s0, s1 in rng) + ".\n")
 
 
@@ -240,7 +241,8 @@ def _apply_adjustment(c: dict, v: dict, units: list[Unit], cfg: SelectionConfig,
 
 
 def visual_check(asset: MediaAsset, cfg: SelectionConfig) -> tuple[list[tuple[float, float]], dict]:
-    """Trechos sem ninguém em cena no vídeo inteiro (amostra a 2 qps, em cache por sha256)."""
+    """Trechos proibidos vistos na imagem do vídeo inteiro (amostra a 2 qps, em cache por sha256): sem ninguém
+    em cena, com barras pretas, ou com gente de fora do elenco num cenário onde o elenco nunca aparece."""
     from pathlib import Path
 
     from ..config import get_settings
@@ -250,28 +252,39 @@ def visual_check(asset: MediaAsset, cfg: SelectionConfig) -> tuple[list[tuple[fl
         return [], {"status": "indisponível: arquivo de vídeo não encontrado (o QA do render ainda alerta)"}
     try:
         from ..edit.qa import FACELESS_INSERT_S
-        from ..edit.vision import boxed_share, boxed_spans, faceless_spans, people_coverage, scan_people
+        from ..edit import vision
         t0 = time.perf_counter()
         duration = float(asset.duration_s or 0)
         if duration <= 0:
             from ..media.probe import probe
             duration = probe(asset.path).duration_s
-        smp = scan_people(asset.path, duration, get_settings().data_dir / "vision", asset.sha256)
+        scan = vision.scan_video(asset.path, duration, get_settings().data_dir / "vision", asset.sha256)
     except Exception as e:  # visão indisponível não impede a seleção; o QA do render ainda alerta
         log.warning("checagem visual falhou: %s", e)
         return [], {"status": f"indisponível: {e}"}
-    cov, bshare = people_coverage(smp), boxed_share(smp)
+    smp = scan.samples
+    cov, bshare = vision.people_coverage(smp), vision.boxed_share(smp)
     info = {"people_coverage": cov, "boxed_share": bshare, "samples": len(smp),
             "seconds": round(time.perf_counter() - t0, 1)}
-    faceless = faceless_spans(smp, FACELESS_INSERT_S) if cov >= MIN_PEOPLE_COVERAGE else []
+    faceless = vision.faceless_spans(smp, FACELESS_INSERT_S) if cov >= MIN_PEOPLE_COVERAGE else []
     # vídeo todo (ou quase) com barras é o formato da própria fonte (ex.: 4:3), não inserção
-    boxed = boxed_spans(smp, FACELESS_INSERT_S) if bshare < 0.5 else []
+    boxed = vision.boxed_spans(smp, FACELESS_INSERT_S) if bshare < 0.5 else []
+    try:
+        tp = vision.third_party_faces(scan, duration, FACELESS_INSERT_S)
+    except Exception as e:  # heurística extra: falhar aqui não derruba as outras checagens
+        log.warning("checagem de terceiros com rosto falhou: %s", e)
+        tp = {"status": f"indisponível: {e}", "spans": []}
+    outsider = tp["spans"]
     spans = sorted([(a, b, "sem ninguém em cena") for a, b in faceless]
-                   + [(a, b, "em outro formato (barras pretas)") for a, b in boxed])
+                   + [(a, b, "em outro formato (barras pretas)") for a, b in boxed]
+                   + [(a, b, "com gente de fora do elenco, em outro cenário") for a, b in outsider])
     parts = [("sem gente: " + ("ativo" if cov >= MIN_PEOPLE_COVERAGE else "desligado (formato sem rosto)")),
-             ("barras: " + ("ativo" if bshare < 0.5 else "desligado (fonte inteira com barras)"))]
+             ("barras: " + ("ativo" if bshare < 0.5 else "desligado (fonte inteira com barras)")),
+             "terceiros com rosto: " + tp["status"]]
     return spans, {**info, "status": "ativo" if spans or cov >= MIN_PEOPLE_COVERAGE else "desligado",
-                   "detail": "; ".join(parts), "faceless_spans": faceless, "boxed_spans": boxed}
+                   "detail": "; ".join(parts), "faceless_spans": faceless, "boxed_spans": boxed,
+                   "third_party_spans": outsider,
+                   "third_party": {k: tp[k] for k in ("status", "cast", "people", "outsider_samples") if k in tp}}
 
 
 def select_clips(s: Session, asset: MediaAsset, tr: Transcript, router: LLMRouter,

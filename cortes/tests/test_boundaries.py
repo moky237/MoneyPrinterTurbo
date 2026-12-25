@@ -203,7 +203,8 @@ def test_scan_people_on_synthetic_video_without_faces(tmp_path):
     smp = scan_people(str(src), 4.0, tmp_path / "cache", "abc")
     assert len(smp) == 8 and all(n == 0 and bx == 0 for _, n, bx in smp)
     assert faceless_spans(smp, 3.0) == [(0.0, 4.0)]
-    assert (tmp_path / "cache" / "abc.people-v2.2fps.json").is_file()
+    assert (tmp_path / "cache" / "abc.people-v3.2fps.json").is_file()
+    assert (tmp_path / "cache" / "abc.people-v3.2fps.npz").is_file()
     assert scan_people(str(src), 4.0, tmp_path / "cache", "abc") == smp   # do cache
 
 
@@ -271,25 +272,25 @@ def test_visual_check_active_threshold_and_incomplete_scan(s, tmp_path, monkeypa
     video.write_bytes(b"x")
     a.path = str(video)
     react = [(i / 2, 1 if i < 90 else 0, 0) for i in range(400)]  # 22% com gente (react com muita cena inserida)
-    monkeypatch.setattr(vision, "scan_people", lambda *a_, **k: react)
+    monkeypatch.setattr(vision, "scan_video", lambda *a_, **k: vision.Scan(react))
     spans, info = visual_check(a, SelectionConfig())
     assert info["status"] == "ativo" and spans == [(45.0, 200.0, "sem ninguém em cena")]
-    monkeypatch.setattr(vision, "scan_people", lambda *a_, **k: [(i / 2, 0, 0) for i in range(400)])
+    monkeypatch.setattr(vision, "scan_video", lambda *a_, **k: vision.Scan([(i / 2, 0, 0) for i in range(400)]))
     spans, info = visual_check(a, SelectionConfig())               # formato sem rosto: não bloqueia tudo
     assert spans == [] and info["status"].startswith("desligado")
     # imagem de arquivo 4:3 COM gente (outro programa) entre 20 e 35 s: pega pelas barras
     archive = [(i / 2, 1, 1 if 40 <= i < 70 else 0) for i in range(400)]
-    monkeypatch.setattr(vision, "scan_people", lambda *a_, **k: archive)
+    monkeypatch.setattr(vision, "scan_video", lambda *a_, **k: vision.Scan(archive))
     spans, info = visual_check(a, SelectionConfig())
     assert spans == [(20.0, 35.0, "em outro formato (barras pretas)")]
     # a fonte inteira é 4:3: barras são o formato dela, não inserção
-    monkeypatch.setattr(vision, "scan_people", lambda *a_, **k: [(i / 2, 1, 1) for i in range(400)])
+    monkeypatch.setattr(vision, "scan_video", lambda *a_, **k: vision.Scan([(i / 2, 1, 1) for i in range(400)]))
     spans, info = visual_check(a, SelectionConfig())
     assert spans == [] and "barras: desligado" in info["detail"]
 
     def broken(*a_, **k):
         raise RuntimeError("varredura incompleta: 3 de ~400 amostras")
-    monkeypatch.setattr(vision, "scan_people", broken)
+    monkeypatch.setattr(vision, "scan_video", broken)
     spans, info = visual_check(a, SelectionConfig())
     assert spans == [] and "incompleta" in info["status"]
 
@@ -302,7 +303,7 @@ def test_scan_people_does_not_cache_incomplete_scan(tmp_path):
                     "-t", "2", str(src)], check=True)
     with pytest.raises(RuntimeError, match="incompleta"):
         scan_people(str(src), 60.0, tmp_path / "cache", "k")      # diz 60 s, o arquivo tem 2 s
-    assert not (tmp_path / "cache" / "k.people-v2.2fps.json").exists()
+    assert not (tmp_path / "cache").exists() or not list((tmp_path / "cache").glob("k.*"))
 
 
 def test_refined_words_anchored_by_text():
@@ -390,3 +391,164 @@ def test_multiscale_pass_only_on_shots_that_need_it():
     assert all(len(s.tiny) == 2 for s in wide) and all(len(s.tiny) == 0 for s in insert)
     keys = [k for k in camera.plan(samples, 1920, 1080) if 5 <= k.t < 15]
     assert {k.layout for k in keys} == {"split"}                               # antes: fit
+
+
+# ------------------------------------------------------------------ terceiros com rosto no mesmo formato (EDT-09)
+def _unit(v):
+    import numpy as np
+    v = np.asarray(v, np.float32)
+    return v / np.linalg.norm(v)
+
+
+def _person(seed):
+    import numpy as np
+    return _unit(np.random.default_rng(seed).normal(size=128))
+
+
+def _scene(kind):
+    """Assinaturas de cenário sintéticas: 'estudio' (verde) e 'rua' (cores de outro lugar)."""
+    import numpy as np
+    from cortes.edit import vision
+    v = np.zeros(vision.SCENE_HS[0] * vision.SCENE_HS[1] + vision.SCENE_GRAY, np.float32)
+    if kind == "estudio":
+        v[5 * 4 + 3], v[5 * 4 + 2], v[-1] = 0.6, 0.3, 0.1
+    else:
+        v[1 * 4 + 1], v[10 * 4 + 2], v[-4] = 0.4, 0.3, 0.3
+    return v
+
+
+def _fake_scan(dur=400.0, insert=(100.0, 120.0), insert_scene="rua", boxed=False, extra=None):
+    """Elenco A e B no estúdio o vídeo todo; uma pessoa C só na inserção. 2 amostras/s."""
+    import numpy as np
+    from cortes.edit import vision
+    rng = np.random.default_rng(7)
+    A, B, C = _person(1), _person(2), _person(3)
+    samples, faces, emb, scene = [], [], [], []
+    for i in range(int(dur * 2)):
+        t = i / 2
+        ins = insert[0] <= t < insert[1]
+        samples.append((t, 1, int(ins and boxed)))
+        who = [C] if ins else ([A] if (i // 20) % 2 == 0 else [B])
+        if extra and extra[0] <= t < extra[1]:
+            who = [extra[2]]
+        for e in who:
+            faces.append((i, 0.4, 0.2, 0.1, 0.15))
+            emb.append(_unit(e + rng.normal(scale=0.02, size=128)))
+        scene.append(_scene(insert_scene if ins else "estudio"))
+    return vision.Scan(samples, faces, np.array(emb), np.array(scene), True)
+
+
+def test_third_party_face_in_other_scene_is_flagged():
+    from cortes.edit import vision
+    r = vision.third_party_faces(_fake_scan(), 400.0, 3.0)
+    assert r["status"] == "ativo" and r["cast"] == 2
+    assert r["spans"] == [(100.0, 120.0)]
+    assert {p["cast"] for p in r["people"] if p["first"] >= 100 and p["last"] < 120} == {False}
+
+
+def test_outsider_in_cast_scene_is_not_flagged():
+    """Gente de fora no próprio estúdio (plateia, equipe, elenco de perfil com identidade ruim): não bloqueia."""
+    from cortes.edit import vision
+    r = vision.third_party_faces(_fake_scan(insert_scene="estudio"), 400.0, 3.0)
+    assert r["spans"] == [] and r["outsider_samples"] == 0
+
+
+def test_boxed_insert_left_to_bars_check_and_short_insert_ignored():
+    from cortes.edit import vision
+    assert vision.third_party_faces(_fake_scan(boxed=True), 400.0, 3.0)["spans"] == []      # já pega pelas barras
+    assert vision.third_party_faces(_fake_scan(insert=(100.0, 102.0)), 400.0, 3.0)["spans"] == []  # < 3 s
+
+
+def test_recurring_guest_is_cast_but_compact_insert_person_is_not():
+    """Convidado que só entra no fim, mas fica minutos (espalhado): elenco. Pessoa de 40 s num ponto: não."""
+    from cortes.edit import vision
+    guest = _person(9)
+    r = vision.third_party_faces(_fake_scan(extra=(250.0, 400.0, guest)), 400.0, 3.0)
+    assert r["cast"] == 3 and r["spans"] == [(100.0, 120.0)]
+    r = vision.third_party_faces(_fake_scan(insert=(100.0, 140.0)), 400.0, 3.0)
+    assert r["spans"] == [(100.0, 140.0)]
+
+
+def test_third_party_check_off_without_model_or_cast():
+    import numpy as np
+    from cortes.edit import vision
+    sc = _fake_scan()
+    assert vision.third_party_faces(vision.Scan(sc.samples), 400.0, 3.0)["status"].startswith("indisponível")
+    alone = vision.Scan(sc.samples[:20], sc.faces[:20], sc.emb[:20], sc.scene[:20], True)   # 10 s, ninguém recorrente
+    assert vision.third_party_faces(alone, 400.0, 3.0)["status"].startswith("desligado")
+    assert vision.third_party_faces(vision.Scan(sc.samples, [], np.zeros((0, 128)), sc.scene, True), 400.0,
+                                    3.0)["status"] == "sem rostos identificáveis"
+
+
+def test_cluster_faces_separates_people_and_merges_same_person():
+    import numpy as np
+    from cortes.edit.vision import cluster_faces
+    rng = np.random.default_rng(0)
+    A, B = _person(11), _person(12)
+    emb = np.array([_unit(x + rng.normal(scale=0.05, size=128)) for x in [A, B, A, A, B, B, A]])
+    lab = cluster_faces(emb)
+    assert len(set(lab)) == 2 and lab[0] == lab[2] == lab[3] == lab[6] and lab[1] == lab[4] == lab[5]
+
+
+def test_face_quality_filter_rejects_profile_and_small_faces():
+    import numpy as np
+    from cortes.edit.vision import face_quality_ok
+
+    def row(w, rex, lex, nx, score=0.95):
+        r = np.zeros(15, np.float32)
+        r[2], r[3], r[4], r[6], r[8], r[14] = w, w * 1.2, rex, lex, nx, score
+        return r
+    assert face_quality_ok(row(100, 130, 170, 150), 640)            # de frente
+    assert not face_quality_ok(row(100, 140, 155, 150), 640)        # perfil: olhos colados
+    assert not face_quality_ok(row(100, 130, 170, 168), 640)        # virado: nariz sobre um olho
+    assert not face_quality_ok(row(20, 105, 112, 108), 640)         # pequeno demais (< 5% de 640)
+    assert not face_quality_ok(row(100, 130, 170, 150, 0.6), 640)   # detecção pouco confiável
+
+
+def test_scene_signature_ignores_people_and_black_bars():
+    import numpy as np
+    from cortes.edit.vision import scene_signature, scene_similarity
+    green = np.zeros((180, 320, 3), np.uint8); green[:] = (40, 200, 60)
+    beach = np.zeros((180, 320, 3), np.uint8); beach[:90] = (230, 180, 120); beach[90:] = (140, 200, 230)
+    person = green.copy(); person[40:180, 120:200] = (30, 60, 200)        # alguém de roupa vermelha no estúdio
+    boxed = green.copy(); boxed[:, :40] = 0; boxed[:, -40:] = 0
+    sg = scene_signature(green, [])
+    sim = lambda img, boxes=(): float(scene_similarity(sg[None], scene_signature(img, list(boxes))[None])[0, 0])
+    assert sim(person, [(120 / 320, 40 / 180, 80 / 320, 50 / 180)]) > 0.95   # a pessoa sai da conta
+    assert sim(boxed) > 0.95                                                # barras não contam
+    assert sim(beach) < 0.3
+
+
+def test_visual_check_blocks_third_party_with_face(s, tmp_path, monkeypatch):
+    from cortes.edit import vision
+    from cortes.selection.pipeline import SelectionConfig, visual_check
+    from test_phase3 import SENTS, _asset_with_transcript
+    a, _ = _asset_with_transcript(s, tmp_path, SENTS)
+    video = tmp_path / "v.mp4"
+    video.write_bytes(b"x")
+    a.path, a.duration_s = str(video), 400.0
+    monkeypatch.setattr(vision, "scan_video", lambda *a_, **k: _fake_scan())
+    spans, info = visual_check(a, SelectionConfig())
+    assert spans == [(100.0, 120.0, "com gente de fora do elenco, em outro cenário")]
+    assert info["third_party_spans"] == [(100.0, 120.0)] and "terceiros com rosto: ativo" in info["detail"]
+
+
+def test_qa_warns_third_party_with_face(tmp_path):
+    from cortes.edit import qa
+    from cortes.media.probe import ffmpeg_exe
+    out = tmp_path / "v.mp4"
+    subprocess.run([ffmpeg_exe(), "-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=gray:s=1080x1920:r=30",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "20", "-shortest",
+                    "-c:v", "libx264", "-c:a", "aac", str(out)], check=True)
+    vis = {"face_coverage": 1.0, "fps": 8.0, "samples": [], "third_party": {"status": "ativo", "spans": [(5.0, 12.0)]}}
+    rep = qa.check(out, 20.0, vis, {"ends_with_sentence": True}, 5)
+    assert rep["longest_third_party_s"] == 7.0 and rep["third_party_check"] == "ativo"
+    assert any("fora do elenco" in w for w in rep["warnings"])
+
+
+def test_blocked_overlap_counts_nested_spans_once():
+    from cortes.analysis.boundaries import blocked_overlap
+    spans = [(10.0, 40.0, "com gente de fora do elenco, em outro cenário"), (20.0, 24.0, "sem ninguém em cena")]
+    total, which = blocked_overlap(0.0, 30.0, spans)
+    assert total == 20.0 and which[2].startswith("com gente")      # 10-30, não 20 + 4
+    assert blocked_overlap(0.0, 30.0, [(5.0, 5.6), (9.0, 9.6)])[0] == pytest.approx(1.2)   # separados ainda somam

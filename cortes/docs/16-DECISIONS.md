@@ -166,5 +166,14 @@ mais de 50% do vídeo = formato da fonte, não inserção. Render com respiro de
 limitado pelas palavras vizinhas que ficaram fora (a última palavra com duração ~0 do whisper era engolida).
 **Adendo (EDT-08):** plano sem pessoa enquadrável estável recebe 2º passe do mesmo detector na resolução original
 (só nesses planos, por custo: ~240 ms/quadro contra ~46 ms a 640 px).
-**Regra do projeto, não exigência oficial:** "sem rosto" é só indício de material de terceiros; a decisão de
+**Adendo (SEL-11, terceiros com rosto no mesmo formato):** a varredura passa a guardar a identidade de cada rosto
+de frente e com detecção confiável (SFace; perfil, nuca e desenho ficam de fora porque dão vetores parecidos entre si
+e formavam uma "pessoa" que aparecia no vídeo todo — caso real) e a cor do cenário sem as pessoas (matiz×saturação +
+brilho dos tons sem cor, sem pixels escuros; a 1ª versão, histograma H-S com correlação, achava a reportagem da praia
+0,7–0,93 parecida com o estúdio por causa das barras e dos tons sem cor). Trecho bloqueado = gente em cena, nenhum
+rosto do elenco, cenário com semelhança < 0,75 a qualquer quadro do elenco. Medido: estúdio 0,82–0,90, inserção
+0,31–0,72. Identidade sozinha erraria com o elenco de perfil; cenário sozinho erraria em vídeo com troca de lugar.
+Limites: inserção de terceiros num cenário parecido com o do elenco, ou com o próprio elenco (ex.: o apresentador em
+outro programa), passa; trecho de terceiros com > 15 s de uma pessoa espalhada por > 2 min vira "elenco".
+**Regra do projeto, não exigência oficial:** "sem rosto", "barras" e "gente de fora do elenco" são só indício de material de terceiros; a decisão de
 direitos continua com a licença (ADR-013) e a revisão humana. O QA do render mantém o alerta.

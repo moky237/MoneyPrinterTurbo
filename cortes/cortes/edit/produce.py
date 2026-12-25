@@ -105,6 +105,23 @@ def short_credit(lic: License | None) -> str:
     return txt[:80]
 
 
+def third_party_in_window(asset: MediaAsset, a: float, b: float) -> dict:
+    """Trechos com gente de fora do elenco em outro cenário dentro de [a, b] (varredura do vídeo inteiro, em cache
+    desde a seleção). Só olhar o trecho não basta: "elenco" depende do vídeo todo."""
+    from ..config import get_settings
+    try:
+        dur = float(asset.duration_s or 0)
+        if dur <= 0:
+            from ..media.probe import probe
+            dur = probe(asset.path).duration_s
+        scan = vision.scan_video(asset.path, dur, get_settings().data_dir / "vision", asset.sha256)
+        tp = vision.third_party_faces(scan, dur, qa.FACELESS_INSERT_S)
+    except Exception as e:  # sem a varredura: o QA registra que esta checagem não rodou
+        return {"status": f"indisponível: {e}", "spans": []}
+    inside = [(round(max(a, x), 2), round(min(b, y), 2)) for x, y in tp["spans"] if min(b, y) - max(a, x) > 0]
+    return {"status": tp["status"], "spans": inside}
+
+
 def produce_clip(s: Session, clip: Clip, refine_model: str | None = "medium", remove_pauses: bool = True,
                  layout_mode: str = "auto", progress=None) -> Clip:
     timings: dict[str, float] = {}
@@ -155,6 +172,7 @@ def produce_clip(s: Session, clip: Clip, refine_model: str | None = "medium", re
     # 3) visão + câmera
     t0 = time.perf_counter()
     vis = vision.analyze(asset.path, start, end, _speech_intervals(words))
+    vis["third_party"] = third_party_in_window(asset, start, end)
     keys = camera.plan(vis["samples"], asset.width, asset.height, mode=layout_mode)
     step("visao_camera", t0)
 

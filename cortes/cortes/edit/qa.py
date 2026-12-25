@@ -77,6 +77,12 @@ def check(path: Path, expected_s: float, vision: dict, signals: dict, captions_c
         warnings.append(f"trecho de {blongest:.1f}s em outro formato (barras pretas): possível imagem de arquivo "
                         "ou de outro programa; conferir a licença antes de publicar")
         pen(5, f"trecho de {blongest:.1f}s com barras pretas (conferir direitos)")
+    tp = vision.get("third_party") or {}
+    tlongest = max((y - x for x, y in tp.get("spans") or []), default=0.0)
+    if tlongest >= FACELESS_INSERT_S:
+        warnings.append(f"trecho de {tlongest:.1f}s com gente de fora do elenco num cenário onde o elenco não aparece: "
+                        "possível vídeo de outro canal, reportagem ou filme; conferir a licença antes de publicar")
+        pen(5, f"trecho de {tlongest:.1f}s com gente de fora do elenco (conferir direitos)")
     if longest >= FACELESS_INSERT_S:
         warnings.append(f"trecho de {longest:.1f}s sem rosto: possível material de terceiros embutido "
                         "(filme, trailer, reportagem); conferir a licença antes de publicar")
@@ -90,6 +96,8 @@ def check(path: Path, expected_s: float, vision: dict, signals: dict, captions_c
     if captions_count == 0:
         pen(20, "sem legendas")
     return {"quality_score": round(max(0.0, score), 1), "issues": issues, "warnings": warnings,
-            "longest_faceless_s": round(longest, 2), "longest_boxed_s": round(blongest, 2), "measured": m,
+            "longest_faceless_s": round(longest, 2), "longest_boxed_s": round(blongest, 2),
+            "longest_third_party_s": round(tlongest, 2), "third_party_check": tp.get("status", "não rodou"),
+            "measured": m,
             "file": {"width": info.width, "height": info.height, "duration_s": info.duration_s, "fps": info.fps,
                      "vcodec": info.vcodec, "acodec": info.acodec, "size_mb": round(path.stat().st_size / 2**20, 2)}}

@@ -51,8 +51,24 @@ Demo: `ingest` → `transcribe` → `analyze` → `render` (ver "Demo ponta a po
 - Re-render dos cortes 21–23: **fit 76/45/61 amostras → 0** (viraram split com zoom, as duas pessoas em quadro),
   QA 100 nos três, passe extra 3,2–4,5 s por corte (11–19 quadros), pico de memória 1,6 GB. 135 testes.
 
+### SEL-11 — terceiros com rosto no mesmo formato (depois do commit 47fbe6f)
+- **Modelo novo, leve:** SFace (OpenCV Zoo, Apache-2.0, 38,7 MB, CPU) em `assets/models/`, **fora do git**
+  (download e sha256 em `assets/models/README.md`). Sem API, chave ou GPU.
+- Varredura v3 (`people-v3`, uma passada só): + identidade dos rostos de frente + cor do cenário sem as pessoas.
+  Elenco = ≥ 15 s espalhado por ≥ 2 min. Bloqueia trecho ≥ 3 s com gente, sem o elenco, em cenário < 0,75 parecido
+  com qualquer quadro do elenco. Na seleção (prompt + código) e no QA do render (`longest_third_party_s`).
+- Calibrado no vídeo real: 1ª versão errou duas vezes (grupo "lixo" de perfis/nucas/desenhos virava elenco;
+  cenário dominado por barras e tons sem cor) — corrigido com filtro de rosto de frente e nova assinatura.
+  Medido: estúdio 0,82–0,90; reportagem de outro programa 0,31–0,72.
+- **Teste real:** cópia do vídeo CC com o trecho de arquivo (109,5–139,5 s) recortado em tela cheia, sem barras
+  (`E:/cortes-data/test-media/curta_terceiros_tela_cheia.mp4`, 828 MB, só teste): barras → nada; nova checagem →
+  109,5–140,0. Vídeo original: 0 falso alarme. `visual_check` e a checagem do render rodaram nos dois arquivos reais.
+  Corte 21 re-renderizado: QA 100, `third_party_check: ativo`, nenhum trecho. Custo da varredura: 97 → 129 s.
+- União dos trechos bloqueados: um "sem ninguém" dentro de "gente de fora" não conta duas vezes. Testes: **146**.
+
 ### Limites honestos
-- Terceiros com rosto no MESMO formato (ex.: reportagem 16:9 inserida) ainda passam; a revisão humana continua.
+- Terceiros com rosto no mesmo formato **num cenário parecido com o do elenco**, ou com o próprio elenco (ex.: o
+  apresentador num trecho de outro programa), ainda passam; a revisão humana continua.
 - Plano muito aberto com uma pessoa só ou com alguém que nem em 1920 px aparece: continua fit.
 - O corte 19 foi escolha da IA começando em "É, eu apresente isso…" (depende do contexto); o avaliador deu 85.
 

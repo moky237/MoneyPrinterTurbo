@@ -66,15 +66,25 @@ class Constraints:
 
 def blocked_overlap(start: float, end: float, spans: list[tuple[float, float]]) -> tuple[float, tuple | None]:
     """Sobreposição TOTAL (s) do corte com trechos bloqueados e o trecho que mais contribui.
-    Total, não por trecho: 0,9 s de dois trechos diferentes somam 1,8 s."""
-    total, best, which = 0.0, 0.0, None
+    Total, não por trecho: 0,9 s de dois trechos diferentes somam 1,8 s. Trechos que se sobrepõem entre si (ex.: um
+    "sem ninguém em cena" dentro de um "gente de fora do elenco") contam uma vez só (união)."""
+    best, which, pieces = 0.0, None, []
     for sp in spans:
-        a, b = sp[0], sp[1]
-        ov = min(end, b) - max(start, a)
-        if ov > 0:
-            total += ov
-            if ov > best:
-                best, which = ov, sp
+        a, b = max(start, sp[0]), min(end, sp[1])
+        if b > a:
+            pieces.append((a, b))
+            if b - a > best:
+                best, which = b - a, sp
+    total, cur_a, cur_b = 0.0, None, None
+    for a, b in sorted(pieces):
+        if cur_b is None or a > cur_b:
+            if cur_b is not None:
+                total += cur_b - cur_a
+            cur_a, cur_b = a, b
+        else:
+            cur_b = max(cur_b, b)
+    if cur_b is not None:
+        total += cur_b - cur_a
     return total, which
 
 
