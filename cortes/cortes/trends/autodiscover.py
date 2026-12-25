@@ -27,7 +27,7 @@ from ..clock import utcnow
 from ..db import audit
 from ..models import DiscoveryProfile, Source, Video, VideoSnapshot
 from ..quota import QuotaExceeded
-from . import scheduler, signals
+from . import language, scheduler, signals
 from . import sources as srcmod
 from .discovery import derived_enabled, score_video
 from .score import normalized_reach, video_format
@@ -62,15 +62,17 @@ def _upsert_video(s: Session, item: dict, src: Source, via: str, now: datetime) 
     return v, True
 
 
-def _apply_metadata(v: Video, item: dict) -> None:
+def _apply_metadata(v: Video, item: dict, ok: set[str] | None = None, now: datetime | None = None) -> bool:
+    """Grava metadados e decide o idioma. Devolve False se o vídeo ficou fora do idioma do radar."""
+    if item.get("duration_s") is not None:
+        v.duration_s = item["duration_s"]
+    v.published_at = v.published_at or item.get("published_at")
     if item.get("title") is not None:
         v.title = item["title"]
         v.tags = item.get("tags") or []
         v.category_id = item.get("category_id") or ""
-        v.language = v.language or item.get("language") or ""
-    v.published_at = v.published_at or item.get("published_at")
-    if item.get("duration_s") is not None:
-        v.duration_s = item["duration_s"]
+        return language.apply(v, item.get("language") or "", ok or set(), now)
+    return True
 
 
 def channel_history_baseline(uploads: list[dict], now: datetime, alpha: float = 0.5) -> dict:
@@ -146,7 +148,8 @@ def run_profile(s: Session, yt, profile: DiscoveryProfile, now: datetime | None 
     now = now or utcnow()
     derived = derived_enabled(derived)
     st = {"searches": 0, "trending_calls": 0, "found": 0, "new_videos": 0, "new_channels": 0,
-          "profiled": 0, "history": 0, "scored": 0, "promoted": 0, "quota_stop": ""}
+          "profiled": 0, "history": 0, "scored": 0, "promoted": 0, "quota_stop": "", "off_language": 0}
+    ok = language.radar_languages(s)
     state = dict(profile.state or {})
     found: dict[str, tuple[dict, str]] = {}  # video_id -> (item, via)
 
@@ -183,7 +186,9 @@ def run_profile(s: Session, yt, profile: DiscoveryProfile, now: datetime | None 
         if created:
             new_videos.append(v)
             if it.get("title") is not None and it.get("views") is not None:  # mostPopular já traz tudo
-                _apply_metadata(v, it)
+                if not _apply_metadata(v, it, ok, now):
+                    st["off_language"] += 1
+                    continue                                   # fora do idioma: nem 1º snapshot
                 s.add(VideoSnapshot(video_id=v.id, taken_at=now, views=it["views"], likes=it.get("likes"),
                                     comments=it.get("comments"), api="youtube.videos.list"))
     # IMPORTANTE: comitar antes de cada chamada à API. A reserva de cota usa conexão própria e o SQLite tem um
@@ -200,7 +205,9 @@ def run_profile(s: Session, yt, profile: DiscoveryProfile, now: datetime | None 
                 v = batch.get(it["video_id"])
                 if v is None:
                     continue
-                _apply_metadata(v, it)
+                if not _apply_metadata(v, it, ok, now):
+                    st["off_language"] += 1
+                    continue
                 if it.get("views") is not None:
                     s.add(VideoSnapshot(video_id=v.id, taken_at=now, views=it["views"], likes=it.get("likes"),
                                         comments=it.get("comments"), api="youtube.videos.list"))
@@ -208,9 +215,12 @@ def run_profile(s: Session, yt, profile: DiscoveryProfile, now: datetime | None 
 
         # 5) perfil dos canais (1 unidade por 50) e histórico dos mais promissores
         stale = now - timedelta(days=7)
+        # canal que só trouxe vídeos de outro idioma não é perfilado (não gasta cota); canal sem vídeo (manual), sim
+        has_in = select(Video.id).where(Video.source_id == Source.id, Video.status != "off_language").exists()
+        has_any = select(Video.id).where(Video.source_id == Source.id).exists()
         to_profile = s.scalars(select(Source).where(
             Source.discovery_profile_id == profile.id, Source.owned.is_(False),
-            (Source.profiled_at.is_(None)) | (Source.profiled_at < stale))).all()
+            (Source.profiled_at.is_(None)) | (Source.profiled_at < stale), has_in | ~has_any)).all()
         for i in range(0, len(to_profile), 50):
             batch = {x.external_id: x for x in to_profile[i:i + 50]}
             for ch in yt.channels(list(batch)):
@@ -234,7 +244,8 @@ def run_profile(s: Session, yt, profile: DiscoveryProfile, now: datetime | None 
         if derived:
             for v in new_videos:  # snapshots criados por video_id não aparecem na coleção já carregada
                 s.expire(v, ["snapshots"])
-        for v in sorted(new_videos, key=raw_vph, reverse=True) if derived else []:
+        for v in sorted((x for x in new_videos if x.status != "off_language"), key=raw_vph,
+                        reverse=True) if derived else []:
             if st["history"] >= profile.profile_channels_per_run:
                 break
             src = v.source

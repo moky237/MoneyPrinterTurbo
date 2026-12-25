@@ -110,7 +110,7 @@ def test_discovery_pipeline_with_fake_transport(s):
     assert len(new) == 3 and src.uploads_playlist_id == "UUx"
     assert discovery.poll_source(s, yt, src, now=now) == []  # não duplica
     st = discovery.poll_due(s, yt, now=now)
-    assert st == {"due": 3, "updated": 2, "missing": 1, "retired": 0}
+    assert st == {"due": 3, "updated": 2, "missing": 1, "retired": 0, "off_language": 0}
     v0 = s.query(Video).filter_by(external_id="v0").one()
     assert v0.duration_s == 2400 and v0.last_trend_score is not None and v0.next_poll_at > now
     assert s.query(Video).filter_by(external_id="v2").one().status == "unavailable"

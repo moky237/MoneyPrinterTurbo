@@ -144,7 +144,9 @@ def poll_due(s: Session, yt, now: datetime | None = None, max_videos: int = 500,
     now = now or utcnow()
     due = s.scalars(select(Video).where(Video.next_poll_at.is_not(None), Video.next_poll_at <= now)
                     .order_by(Video.next_poll_at, desc(Video.last_trend_score)).limit(max_videos)).all()
-    stats = {"due": len(due), "updated": 0, "missing": 0, "retired": 0}
+    stats = {"due": len(due), "updated": 0, "missing": 0, "retired": 0, "off_language": 0}
+    from .language import apply as apply_language, radar_languages
+    ok = radar_languages(s)
     for i in range(0, len(due), 50):
         batch = due[i:i + 50]
         by_id = {v.external_id: v for v in batch}
@@ -165,7 +167,9 @@ def poll_due(s: Session, yt, now: datetime | None = None, max_videos: int = 500,
                 v.title = item["title"]
                 v.tags = item.get("tags") or []
                 v.category_id = item.get("category_id") or v.category_id
-                v.language = v.language or item.get("language") or ""
+                if not apply_language(v, item.get("language") or "", ok, now):
+                    stats["off_language"] += 1   # 1º contato (ex.: upload de fonte monitorada) fora do idioma
+                    continue
             v.published_at = v.published_at or item["published_at"]
             v.duration_s = item["duration_s"] if item.get("duration_s") is not None else v.duration_s
             s.add(VideoSnapshot(video_id=v.id, taken_at=now, views=item["views"], likes=item["likes"],
@@ -212,3 +216,21 @@ def purge_third_party_metrics(s: Session, ttl_days: int, now: datetime | None = 
     audit(s, "purge_third_party_metrics", cutoff=cutoff.isoformat(), rows=n)
     s.commit()
     return n
+
+
+def reclassify_languages(s: Session, now: datetime | None = None) -> dict:
+    """Refaz a decisão de idioma de todos os vídeos guardados (sem API): para mudar o idioma do perfil ou após
+    ajustar o detector. Vídeo que volta ao escopo volta a ser medido."""
+    from collections import Counter
+
+    from .language import apply as apply_language, radar_languages
+    ok = radar_languages(s)
+    out: Counter = Counter()
+    for v in s.scalars(select(Video).where(Video.title != "")):
+        before = v.status
+        apply_language(v, None if v.declared_language else v.language, ok, now)
+        out[v.language or "?"] += 1
+        if before != v.status:
+            out["->" + v.status] += 1
+    s.commit()
+    return {"accepted": sorted(ok), "by_language": dict(out.most_common())}

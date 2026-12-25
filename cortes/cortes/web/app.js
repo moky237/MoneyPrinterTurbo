@@ -314,26 +314,32 @@ async function renderOverview(sec) {
 }
 
 // ------------------------------------------------------------------ Radar
-const radarState = { limit: 50, minMinutes: 0, selected: null };
+const radarState = { limit: 50, minMinutes: 0, allLanguages: false, selected: null };
 const VIA = { source: "fonte monitorada", search: "busca", trending: "em alta", related: "relacionado", manual: "manual" };
 
 async function renderRadar(sec) {
-  const d = await api(`/api/radar?limit=${radarState.limit}&min_minutes=${radarState.minMinutes}`);
+  const d = await api(`/api/radar?limit=${radarState.limit}&min_minutes=${radarState.minMinutes}` +
+    `&all_languages=${radarState.allLanguages}`);
   const limitSel = el("select", { "aria-label": "Quantidade" }, [25, 50, 100, 200, 500].map((n) =>
     el("option", { value: n, selected: n === radarState.limit, text: n })));
   const minIn = el("input", { type: "number", min: 0, step: 1, value: radarState.minMinutes, style: { width: "5rem" } });
+  const allLang = el("input", { type: "checkbox", checked: radarState.allLanguages });
   const go = el("button", { class: "primary", text: "Aplicar", onclick: () => {
-    radarState.limit = Number(limitSel.value); radarState.minMinutes = Math.max(0, Number(minIn.value) || 0); show("radar");
+    radarState.limit = Number(limitSel.value); radarState.minMinutes = Math.max(0, Number(minIn.value) || 0);
+    radarState.allLanguages = allLang.checked; show("radar");
   } });
+  const langs = (d.languages || []).join(", ") || "todos";
   const toolbar = el("div", { class: "toolbar" },
-    el("label", null, "Mostrar", limitSel), el("label", null, "Duração mínima (min)", minIn), go,
-    el("span", { class: "grow" }), el("span", { class: "muted small", text: `${d.videos.length} vídeos` }));
+    el("label", null, "Mostrar", limitSel), el("label", null, "Duração mínima (min)", minIn),
+    el("label", null, allLang, "Outros idiomas"), go,
+    el("span", { class: "grow" }), el("span", { class: "muted small", text: `${d.videos.length} vídeos · idioma do radar: ${langs}` +
+      (d.hidden_off_language ? ` · ${fmtN(d.hidden_off_language)} de outros idiomas ocultos` : "") }));
   const note = d.derived_metrics
     ? el("p", { class: "note info" }, el("strong", { text: "Trend Score: " }), d.score_label, ". Ordenado pela nota.")
     : el("p", { class: "note", text: `${d.note}. Ordenado pela média de views por hora desde a publicação.` });
 
   const detail = el("div", { id: "radar-detail" });
-  const headers = [{ label: "Título" }, { label: "Canal" }, { label: "Via" }, { label: "Duração", num: true },
+  const headers = [{ label: "Título" }, { label: "Canal" }, { label: "Idioma" }, { label: "Via" }, { label: "Duração", num: true },
     { label: "Publicado" }, { label: "Views", num: true }, { label: "Views/h", num: true }, { label: "Ganho recente", num: true }];
   if (d.derived_metrics) headers.push({ label: "Trend Score", num: true });
 
@@ -344,6 +350,8 @@ async function renderRadar(sec) {
       el("td", { class: "title-cell" }, extLink(v.url, v.title), el("div", { class: "muted small", text: `${v.snapshots} snapshot(s)` })),
       el("td", null, v.source ? v.source.name : "—",
         v.source && !v.source.monitored ? el("div", { class: "muted small", text: "não monitorada" }) : null),
+      el("td", { text: v.language || "?", title: v.language_check || "",
+        class: v.status === "off_language" ? "muted" : null }),
       el("td", { text: VIA[v.discovered_via] || v.discovered_via }),
       el("td", { class: "num", text: fmtDur(v.duration_s) }),
       el("td", { text: fmtDate(v.published_at), title: fmtAgo(v.published_at) }),

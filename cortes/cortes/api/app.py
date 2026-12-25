@@ -29,6 +29,7 @@ from ..config import get_settings
 from ..db import audit, session_scope
 from ..models import (Analysis, AuditEvent, Clip, DiscoveryProfile, Job, License, MediaAsset, Source, Topic,
                       TopicSnapshot, TrendScore, Video, VideoSnapshot, Worker)
+from ..trends.language import radar_languages
 from ..trends.discovery import derived_enabled, simple_metrics
 from ..trends.sources import on_clip_reviewed
 
@@ -212,12 +213,19 @@ def create_app(extra_hosts: list[str] | None = None) -> FastAPI:
 
     # ------------------------------------------------------------------ radar
     @app.get("/api/radar")
-    def radar(limit: int = Query(50, ge=1, le=500), min_minutes: float = Query(0.0, ge=0)) -> dict:
+    def radar(limit: int = Query(50, ge=1, le=500), min_minutes: float = Query(0.0, ge=0),
+              all_languages: bool = Query(False)) -> dict:
         now = utcnow()
         derived = derived_enabled()
         with session_scope() as s:
+            ok = radar_languages(s)
+            hidden = cnt_off = s.scalar(select(func.count(Video.id)).where(Video.status == "off_language")) or 0
             q = (select(Video).where(Video.title != "")
                  .options(selectinload(Video.snapshots), selectinload(Video.source)))
+            if not all_languages:
+                q = q.where(Video.status != "off_language")
+            else:
+                hidden = 0
             if min_minutes > 0:
                 q = q.where(Video.duration_s >= min_minutes * 60)
             if derived:
@@ -237,6 +245,7 @@ def create_app(extra_hosts: list[str] | None = None) -> FastAPI:
                        "url": video_url(v.platform, v.external_id), "published_at": iso(v.published_at),
                        "duration_s": v.duration_s, "discovered_via": v.discovered_via,
                        "discovered_at": iso(v.discovered_at), "status": v.status,
+                       "language": v.language, "language_check": v.language_check,
                        "source": ({"id": src.id, "name": src.name, "monitored": src.monitored,
                                    "discovered_via": src.discovered_via} if src else None),
                        "snapshots": len(v.snapshots), "metrics": m}
@@ -251,7 +260,8 @@ def create_app(extra_hosts: list[str] | None = None) -> FastAPI:
                 rows.sort(key=lambda r: -(r["metrics"].get("avg_views_per_hour") or 0))
                 rows = rows[:limit]
         return {"derived_metrics": derived, "note": None if derived else DERIVED_OFF_MSG,
-                "score_label": "métrica própria — não é do YouTube" if derived else None, "videos": rows}
+                "score_label": "métrica própria — não é do YouTube" if derived else None, "videos": rows,
+                "languages": sorted(ok), "hidden_off_language": hidden, "off_language_total": cnt_off}
 
     @app.get("/api/videos/{video_id}/snapshots")
     def video_snapshots(video_id: int) -> dict:

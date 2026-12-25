@@ -136,6 +136,9 @@ def cmd_discover(a) -> None:
         if a.action == "purge":
             print(discovery.purge_third_party_metrics(s, get_settings().third_party_metrics_ttl_days), "linhas apagadas")
             return
+        if a.action == "lang":   # sem API: refaz a decisão de idioma dos vídeos guardados
+            _p(discovery.reclassify_languages(s))
+            return
         yt = YouTubeClient(s)
         if a.action == "sources":
             for src in s.scalars(select(Source).where(Source.monitored.is_(True))):
@@ -375,7 +378,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--editorial-value", action="store_true")
 
     p = sub.add_parser("discover", help="sources/due gastam cota da YouTube Data API; purge não")
-    p.set_defaults(f=cmd_discover); p.add_argument("action", choices=["sources", "due", "auto", "purge"])
+    p.set_defaults(f=cmd_discover); p.add_argument("action", choices=["sources", "due", "auto", "purge", "lang"])
 
     p = sub.add_parser("profile-add", help="perfil de descoberta automática (nicho/palavras-chave)")
     p.set_defaults(f=cmd_profile_add); p.add_argument("name"); p.add_argument("--niche", default="")

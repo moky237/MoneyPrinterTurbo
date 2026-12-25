@@ -105,6 +105,15 @@ manuais; expande pelos canais em destaque das melhores (channelSections). Exige 
 Bloqueio: decisão e pedido do usuário (formulário de auditoria, caso "Analytics & Reporting"). Afeta DISC-02, 09,
 10, 11, 12 em produção. Até lá: `CORTES_YT_DERIVED_METRICS=0`, radar com dados brutos.
 
+### DISC-15 Filtro de idioma no radar — `done` · P1
+Idioma = o declarado pelo YouTube (`defaultAudioLanguage`/`defaultLanguage`, só o idioma-base: "pt-PT" = "pt")
+conferido com o título e as tags (escrita não latina; palavras funcionais; ã/õ × ñ/¿/¡). O texto só contraria o
+declarado com sinal forte. Fora do idioma do perfil: `status=off_language`, sem medições (não gasta cota), canal
+não é perfilado, fora dos assuntos; desconhecido NÃO é filtrado. Painel: coluna Idioma (com o porquê) e opção
+"Outros idiomas". `discover lang` refaz a decisão sem API (perfil com "pt,en" aceita os dois). Real: 340 vídeos →
+150 em pt + 1 desconhecido no radar, 189 fora; 2 vídeos brasileiros declarados "ja"/"en-US" recuperados pelo texto;
+nenhum vídeo declarado pt tirado. Limite: título só com nomes próprios fica com o declarado; cirílico vira "ru".
+
 ### DISC-14 NER de personalidades e agrupamento semântico de assuntos — `todo` · P2
 Hoje assuntos são termos; juntar variações ("Milei", "Javier Milei") com embeddings locais ou IA barata.
 

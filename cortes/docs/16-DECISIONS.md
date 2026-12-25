@@ -177,3 +177,13 @@ Limites: inserção de terceiros num cenário parecido com o do elenco, ou com o
 outro programa), passa; trecho de terceiros com > 15 s de uma pessoa espalhada por > 2 min vira "elenco".
 **Regra do projeto, não exigência oficial:** "sem rosto", "barras" e "gente de fora do elenco" são só indício de material de terceiros; a decisão de
 direitos continua com a licença (ADR-013) e a revisão humana. O QA do render mantém o alerta.
+
+## ADR-020 — Filtro de idioma do radar: declarado conferido com o texto (2026-12-25)
+**Contexto:** a busca com `regionCode=BR` e `relevanceLanguage=pt` e o mostPopular do Brasil trazem muito conteúdo
+estrangeiro (no radar real: 189 de 340 vídeos). O idioma declarado pelo criador ajuda mas falha: "pt-PT" em quase
+todo vídeo brasileiro (padrão do canal), vlog brasileiro declarado "ja", vídeo brasileiro declarado "en-US".
+**Decisão:** sem dependência nova nem IA. Vale o idioma-base declarado; o texto (escrita, palavras funcionais,
+ã/õ, ñ/¿/¡) só o contraria com ≥ 3 pontos e 3× o 2º idioma. Desconhecido fica no radar (filtrar no escuro esconde
+oportunidade). Fora do idioma: sem medições e sem perfil de canal (economia de cota), reversível por `discover
+lang` se o perfil mudar. Vídeo já licenciado/baixado nunca muda de status por idioma.
+**Regra do projeto, não exigência oficial.** Título e tags continuam sendo dados não confiáveis (só contados).

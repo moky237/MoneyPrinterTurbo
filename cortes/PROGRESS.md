@@ -77,6 +77,14 @@ Demo: `ingest` → `transcribe` → `analyze` → `render` (ver "Demo ponta a po
 - Observação: buscas com `regionCode=BR` e `relevanceLanguage=pt` trazem muito conteúdo estrangeiro (Argentina,
   Indonésia, EUA, Índia) e a maior parte é Short; filtro por idioma do áudio/título ainda não existe.
 
+### DISC-15 — filtro de idioma no radar (2026-12-25)
+- `trends/language.py` (sem dependência nova, sem IA): idioma declarado pelo YouTube (base) conferido com o título.
+  Fora do idioma do perfil → `off_language`: sem medição, sem perfil de canal, fora dos assuntos e oculto no painel
+  (opção "Outros idiomas"; coluna Idioma com o porquê). `discover lang` reclassifica sem API.
+- Banco real: colunas `declared_language` e `language_check` (migração aditiva via `init-db`), cópia de segurança
+  antes em `E:/cortes-data/cortes.antes-idioma.db`. Resultado: 150 vídeos pt + 1 desconhecido no radar, 189 fora,
+  147 acompanhados, 27 longos (≥ 10 min) em pt. Conferido no painel reiniciado. Testes: **163**.
+
 ### Limites honestos
 - Terceiros com rosto no mesmo formato **num cenário parecido com o do elenco**, ou com o próprio elenco (ex.: o
   apresentador num trecho de outro programa), ainda passam; a revisão humana continua.

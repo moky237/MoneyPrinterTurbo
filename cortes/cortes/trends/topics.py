@@ -64,7 +64,7 @@ def update_topics(s: Session, now: datetime | None = None, window_h: int = 72, k
     now = now or utcnow()
     since = now - timedelta(hours=window_h)
     vids = s.scalars(select(Video).where(Video.published_at.is_not(None), Video.published_at >= since,
-                                         Video.title != "")).all()
+                                         Video.title != "", Video.status != "off_language")).all()
     agg: dict[str, dict] = defaultdict(lambda: {"videos": set(), "channels": set(), "momentum": 0.0,
                                                 "labels": Counter(), "kind": "term", "lang": Counter()})
     for v in vids:

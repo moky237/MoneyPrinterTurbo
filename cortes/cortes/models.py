@@ -143,12 +143,14 @@ class Video(Base):
     title: Mapped[str] = mapped_column(Text, default="")          # dado não confiável
     published_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     duration_s: Mapped[float | None] = mapped_column(Float, nullable=True)
-    language: Mapped[str] = mapped_column(String(16), default="")
+    language: Mapped[str] = mapped_column(String(16), default="")   # idioma decidido (ver trends/language.py)
+    declared_language: Mapped[str] = mapped_column(String(16), default="")  # o que o YouTube informou
+    language_check: Mapped[str] = mapped_column(String(80), default="")     # como o idioma foi decidido
     tags: Mapped[list] = mapped_column(JSON, default=list)
     category_id: Mapped[str] = mapped_column(String(8), default="")
     discovered_via: Mapped[str] = mapped_column(String(32), default="source")  # source|search|trending
     discovered_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
-    # discovered -> (licença) -> acquired -> transcribed -> analyzed
+    # discovered -> (licença) -> acquired -> transcribed -> analyzed; off_language = fora do idioma do radar
     status: Mapped[str] = mapped_column(String(24), default="discovered")
     media_path: Mapped[str] = mapped_column(Text, default="")
     media_sha256: Mapped[str] = mapped_column(String(64), default="")
