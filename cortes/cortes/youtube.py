@@ -64,7 +64,8 @@ class YouTubeClient:
 
     def _get(self, method: str, path: str, params: dict) -> dict:
         quota.reserve(self.s, BUCKET_OF.get(method, BUCKET), COSTS[method])  # reserva antes; se não couber, nem chama
-        r = self.http.get(f"{API}/{path}", params={**params, "key": self.api_key})
+        # chave no cabeçalho, nunca na URL: URLs vão para logs (o httpx registra cada requisição em INFO)
+        r = self.http.get(f"{API}/{path}", params=params, headers={"x-goog-api-key": self.api_key})
         if r.status_code != 200:
             try:
                 err = r.json()["error"]

@@ -66,6 +66,17 @@ Demo: `ingest` → `transcribe` → `analyze` → `render` (ver "Demo ponta a po
   Corte 21 re-renderizado: QA 100, `third_party_check: ativo`, nenhum trecho. Custo da varredura: 97 → 129 s.
 - União dos trechos bloqueados: um "sem ninguém" dentro de "gente de fora" não conta duas vezes. Testes: **146**.
 
+### Ciclo de descoberta real e correção de segurança (depois do commit 8e983e3)
+- `discover auto`: 3 buscas + 2 mostPopular → 224 vídeos (115 novos), 95 canais novos perfilados. `discover due`:
+  186 vídeos re-medidos (~9,8 h depois do 1º ciclo). Banco: 340 vídeos, 553 snapshots, 61 vídeos ≥ 10 min.
+  Cota do dia: search 9, default 19, stats 5. Derivadas desligadas (ADR-011): só dados brutos.
+- **Segurança:** o log INFO do httpx imprimia a URL inteira, com a chave da YouTube API na query. Corrigido: chave
+  no cabeçalho `x-goog-api-key` (testado contra a API real no `discover due`) e httpx/httpcore em WARNING na CLI.
+  Nenhum arquivo de log em `E:/cortes-data` continha a chave; ela apareceu na saída do terminal desta sessão e das
+  anteriores. Recomendação ao usuário: gerar chave nova e restringi-la à YouTube Data API.
+- Observação: buscas com `regionCode=BR` e `relevanceLanguage=pt` trazem muito conteúdo estrangeiro (Argentina,
+  Indonésia, EUA, Índia) e a maior parte é Short; filtro por idioma do áudio/título ainda não existe.
+
 ### Limites honestos
 - Terceiros com rosto no mesmo formato **num cenário parecido com o do elenco**, ou com o próprio elenco (ex.: o
   apresentador num trecho de outro programa), ainda passam; a revisão humana continua.
