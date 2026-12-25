@@ -72,3 +72,26 @@ HANDLERS = {
     "discover.due": discover_due,
     "discover.purge": discover_purge,
 }
+
+
+def _register_more() -> None:
+    from .production import HANDLERS as prod
+    HANDLERS.update(prod)
+    try:
+        from .publishing.queue import HANDLERS as pub
+        HANDLERS.update(pub)
+    except ImportError:
+        pass
+    try:
+        from .maintenance import HANDLERS as maint
+        HANDLERS.update(maint)
+    except ImportError:
+        pass
+    try:
+        from .partners import HANDLERS as part
+        HANDLERS.update(part)
+    except ImportError:
+        pass
+
+
+_register_more()

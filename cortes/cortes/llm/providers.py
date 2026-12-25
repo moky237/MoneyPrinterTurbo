@@ -142,8 +142,12 @@ class OpenAICompatProvider:
         body = {"model": self.model, "temperature": req.temperature, "max_tokens": req.max_output_tokens,
                 "messages": [{"role": "system", "content": req.system}, {"role": "user", "content": req.prompt}]}
         sch = req.json_schema()
-        if sch:
+        if sch and getattr(self, "json_schema_ok", True):
             body["response_format"] = {"type": "json_schema", "json_schema": {"name": "out", "schema": sch}}
+        elif sch:   # provedor sem json_schema estrito: pede JSON e manda o esquema no texto (o router valida)
+            body["response_format"] = {"type": "json_object"}
+            body["messages"][0]["content"] += ("\n\nResponda SÓ com um objeto JSON que siga este esquema:\n"
+                                               + json.dumps(sch, ensure_ascii=False)[:6000])
         t0 = time.perf_counter()
         headers = {"Authorization": f"Bearer {self.key}"} if self.key else {}
         try:
@@ -159,8 +163,27 @@ class OpenAICompatProvider:
                            latency_ms=int((time.perf_counter() - t0) * 1000))
 
 
+# Provedores compatíveis com OpenAI com nível gratuito (R7). Limites publicados -> teto LOCAL abaixo deles (nunca
+# rodízio de chaves nem várias contas para fugir do limite: termos de uso). max_in = maior prompt aceito (tokens
+# estimados): Groq tem 8 mil tokens/min no gratuito, então só serve para avaliação/títulos, não para a seleção.
+FREE_COMPAT = {
+    "groq": {"base": "https://api.groq.com/openai/v1", "key": "CORTES_GROQ_API_KEY", "day_cap": 90, "max_in": 7000,
+             "json_schema": True},
+    "openrouter": {"base": "https://openrouter.ai/api/v1", "key": "CORTES_OPENROUTER_API_KEY", "day_cap": 45,
+                   "max_in": 60000, "json_schema": False},
+    "cloudflare": {"base": "https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1",
+                   "key": "CORTES_CLOUDFLARE_API_TOKEN", "day_cap": 40, "max_in": 30000, "json_schema": False},
+    # llama.cpp (build Vulkan: sem CUDA/cuBLAS/cuDNN) servindo em localhost; R7 recomenda para avaliação/títulos
+    "llamacpp": {"base": "http://127.0.0.1:8080/v1", "key": "", "day_cap": 0, "max_in": 12000, "json_schema": False,
+                 "local": True},
+}
+
+
 def make_provider(spec: str):
-    """'gemini:gemini-3.8-flash' | 'anthropic:claude-sonnet-5-5' | 'openai:gpt-x' | 'ollama:qwen3:8b'."""
+    """'gemini:gemini-3.8-flash' | 'groq:openai/gpt-oss-120b' | 'openrouter:google/gemma-4:free' |
+    'cloudflare:@cf/qwen/qwen3-30b-a3b-fp8' | 'llamacpp:qwen3-4b' | 'ollama:qwen3:4b' | 'anthropic:...' | 'openai:...'.
+
+    Devolve None quando falta a chave do provedor (a cadeia pula sem erro; o painel mostra o que está ativo)."""
     kind, _, model = spec.partition(":")
     if kind == "gemini":
         return GeminiProvider(model)
@@ -171,5 +194,26 @@ def make_provider(spec: str):
     if kind == "ollama":
         prov = OpenAICompatProvider(model, api_key="", base_url=os.environ.get("CORTES_OLLAMA_URL", "http://localhost:11434/v1"))
         prov.local = True   # roda nesta máquina: custo em US$ zero
+        prov.name = "ollama"
+        return prov
+    if kind in FREE_COMPAT:
+        cfg = FREE_COMPAT[kind]
+        key = os.environ.get(cfg["key"], "") if cfg["key"] else ""
+        if cfg["key"] and not key:
+            return None
+        if cfg.get("local") and not os.environ.get(f"CORTES_{kind.upper()}_URL"):
+            return None   # servidor local só entra na cadeia depois de instalado e configurado
+        base = os.environ.get(f"CORTES_{kind.upper()}_URL", cfg["base"])
+        if "{account}" in base:
+            acct = os.environ.get("CORTES_CLOUDFLARE_ACCOUNT_ID", "")
+            if not acct:
+                return None
+            base = base.format(account=acct)
+        prov = OpenAICompatProvider(model, api_key=key, base_url=base)
+        prov.name = kind
+        prov.local = bool(cfg.get("local"))
+        prov.day_cap = int(os.environ.get(f"CORTES_LLM_CAP_{kind.upper()}_DAY", cfg["day_cap"]))
+        prov.max_in = int(cfg["max_in"])
+        prov.json_schema_ok = cfg["json_schema"]
         return prov
     raise LLMError(f"provedor desconhecido: {spec!r}")

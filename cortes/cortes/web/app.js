@@ -79,13 +79,22 @@ function fmtBytes(b) {
 }
 
 // ------------------------------------------------------------------ API
+const SESSION = { user: null, csrf: null, authRequired: true };
 async function api(path, opts = {}) {
+  const write = opts.method && !["GET", "HEAD"].includes(opts.method);
   const res = await fetch(path, {
     ...opts,
-    headers: { Accept: "application/json", ...(opts.body ? { "Content-Type": "application/json" } : {}) },
+    credentials: "same-origin",
+    headers: { Accept: "application/json", ...(opts.body || write ? { "Content-Type": "application/json" } : {}),
+      ...(write && SESSION.csrf ? { "X-CSRF-Token": SESSION.csrf } : {}) },
+    body: opts.body || (write ? "{}" : undefined),
   });
   let data = null;
   try { data = await res.json(); } catch { /* corpo vazio */ }
+  if (res.status === 401 && !path.startsWith("/api/auth/") && typeof showLogin === "function") {
+    showLogin();
+    throw new Error("sessão expirada: faça login");
+  }
   if (!res.ok) {
     const detail = data && data.detail ? (typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail)) : res.statusText;
     throw new Error(`${res.status}: ${detail}`);
@@ -100,8 +109,7 @@ function toast(msg, kind = "") {
 }
 
 function actor() {
-  const v = document.getElementById("actor").value.trim();
-  return v || "painel";
+  return (SESSION.user && SESSION.user.username) || "painel";
 }
 
 // ------------------------------------------------------------------ peças visuais
@@ -319,24 +327,26 @@ const VIA = { source: "fonte monitorada", search: "busca", trending: "em alta", 
 
 async function renderRadar(sec) {
   const d = await api(`/api/radar?limit=${radarState.limit}&min_minutes=${radarState.minMinutes}` +
-    `&all_languages=${radarState.allLanguages}`);
+    `&all_languages=${radarState.allLanguages}&sort=${encodeURIComponent(radarState.sort || "avg_views_per_hour")}`);
   const limitSel = el("select", { "aria-label": "Quantidade" }, [25, 50, 100, 200, 500].map((n) =>
     el("option", { value: n, selected: n === radarState.limit, text: n })));
   const minIn = el("input", { type: "number", min: 0, step: 1, value: radarState.minMinutes, style: { width: "5rem" } });
   const allLang = el("input", { type: "checkbox", checked: radarState.allLanguages });
+  const sortSel = el("select", { "aria-label": "Ordenar" }, Object.entries(d.sorts || {}).map(([k, t]) =>
+    el("option", { value: k, text: t, selected: k === (radarState.sort || "avg_views_per_hour") })));
   const go = el("button", { class: "primary", text: "Aplicar", onclick: () => {
     radarState.limit = Number(limitSel.value); radarState.minMinutes = Math.max(0, Number(minIn.value) || 0);
-    radarState.allLanguages = allLang.checked; show("radar");
+    radarState.allLanguages = allLang.checked; radarState.sort = sortSel.value; show("radar");
   } });
   const langs = (d.languages || []).join(", ") || "todos";
   const toolbar = el("div", { class: "toolbar" },
     el("label", null, "Mostrar", limitSel), el("label", null, "Duração mínima (min)", minIn),
-    el("label", null, allLang, "Outros idiomas"), go,
+    el("label", null, allLang, "Outros idiomas"), d.derived_metrics ? null : el("label", null, "Ordenar por", sortSel), go,
     el("span", { class: "grow" }), el("span", { class: "muted small", text: `${d.videos.length} vídeos · idioma do radar: ${langs}` +
       (d.hidden_off_language ? ` · ${fmtN(d.hidden_off_language)} de outros idiomas ocultos` : "") }));
   const note = d.derived_metrics
     ? el("p", { class: "note info" }, el("strong", { text: "Trend Score: " }), d.score_label, ". Ordenado pela nota.")
-    : el("p", { class: "note", text: `${d.note}. Ordenado pela média de views por hora desde a publicação.` });
+    : el("p", { class: "note", text: `${d.note}. Ordenação por número bruto ou conta simples (permitido pelo guia oficial).` });
 
   const detail = el("div", { id: "radar-detail" });
   const headers = [{ label: "Título" }, { label: "Canal" }, { label: "Idioma" }, { label: "Via" }, { label: "Duração", num: true },
@@ -617,11 +627,9 @@ async function renderJobs(sec, { silent } = {}) {
 }
 
 // ------------------------------------------------------------------ início
-document.addEventListener("DOMContentLoaded", () => {
-  const actorIn = document.getElementById("actor");
-  actorIn.value = localStorage.getItem("cortes.actor") || "painel";
-  actorIn.addEventListener("change", () => localStorage.setItem("cortes.actor", actorIn.value.trim() || "painel"));
+document.addEventListener("DOMContentLoaded", async () => {
   window.addEventListener("hashchange", () => show(currentTab()));
+  if (typeof boot === "function" && !(await boot())) return;   // login (ops.js)
   show(currentTab());
   setInterval(() => {
     if (document.hidden || !AUTO_REFRESH.has(current)) return;

@@ -15,7 +15,7 @@ from ..analysis.units import build_units, flatten_words
 from ..clock import utcnow
 from ..config import get_settings
 from ..db import audit
-from ..models import Clip, License, MediaAsset, Transcript
+from ..models import Channel, Clip, License, MediaAsset, Transcript
 from ..media.probe import nvenc_status
 from ..rights import assert_can_process
 from ..storage import require_free_space
@@ -184,19 +184,26 @@ def produce_clip(s: Session, clip: Clip, refine_model: str | None = "medium", re
 
     # 5) legendas no tempo de saída
     t0 = time.perf_counter()
+    edits = dict(clip.edits or {})
+    cap_words, fixes_used = captions.apply_fixes(words, edits.get("caption_fixes"))
     out_words = []
-    for w in words:
+    for w in cap_words:
         a, b = edl.map_clamped(w["s"] - start), edl.map_clamped(w["e"] - start)
         if b - a >= 0.03:
             out_words.append({"w": w["w"], "s": a, "e": b})
     # crédito da licença que vale AGORA (a da ingestão pode ter sido substituída)
     lic = s.get(License, decision.license_id) if decision.license_id else None
-    ass = captions.build_ass(out_words, edl.duration, hook=clip.hook, credit=short_credit(lic))
+    chan = s.get(Channel, clip.channel_id) if clip.channel_id else None
+    style, style_name = captions.style_for(chan.settings if chan else None, edits)
+    ass = captions.build_ass(out_words, edl.duration, st=style, hook=clip.hook, credit=short_credit(lic))
     step("legendas", t0)
 
     # 6) render
     t0 = time.perf_counter()
-    out = out_dir / f"clip-{clip.id}.mp4"
+    # nome com versão: no Windows, o arquivo anterior pode estar aberto no player do painel (não dá p/ sobrescrever)
+    version = int((clip.render_info or {}).get("version") or 0) + 1
+    previous = [clip.render_path, clip.thumb_path]
+    out = out_dir / f"clip-{clip.id}-v{version}.mp4"
     res = render(asset.path, start, asset.width, asset.height, asset.fps or 30.0, keys, edl, wav, ass, out, work)
     step("render", t0)
 
@@ -206,7 +213,9 @@ def produce_clip(s: Session, clip: Clip, refine_model: str | None = "medium", re
     if out_words:   # borda medida no que vai ao ar (palavras da legenda final), não na seleção
         sig = {**sig, "starts_with_context_word": starts_with_context_word(" ".join(w["w"] for w in out_words)),
                "ends_with_sentence": ends_with_sentence(out_words[-1]["w"]), "edges_from": "legenda final"}
-    report = qa.check(out, edl.duration, vis, sig, ass.count("Dialogue: 1,"))
+    report = qa.check(out, edl.duration, vis, sig, ass.count("Dialogue: 1,"),
+                      ctx={"out_words": out_words, "style": style, "hook": clip.hook, "title": clip.title,
+                           "credit": short_credit(lic), "credit_required": bool(lic and lic.requires_attribution)})
     step("qa", t0)
 
     layouts: dict[str, int] = {}
@@ -221,11 +230,23 @@ def produce_clip(s: Session, clip: Clip, refine_model: str | None = "medium", re
         "encoder_fallback_reason": "" if "nvenc" in res.encoder else nvenc_status()[1], "source_duration_s": round(end - start, 2), "output_duration_s": round(edl.duration, 2),
         "pauses_removed_s": round((end - start) - edl.duration, 2), "edl_segments": len(edl.segments),
         "refine_model": refine_used, "words": len(out_words), "vision": {k: v for k, v in vis.items() if k != "samples"},
-        "layouts": layouts, "audio": aud, "rendered_at": utcnow().isoformat()})
+        "layouts": layouts, "audio": aud, "rendered_at": utcnow().isoformat(), "version": version,
+        "caption_style": style_name, "caption_fixes_applied": fixes_used,
+        # palavras como saíram da transcrição (tempo na FONTE): base para o editor de legenda do painel
+        "caption_words": [{"w": w["w"], "s": round(w["s"], 2)} for w in words]})
+    edits["dirty"] = False
+    clip.edits = edits
     clip.status = "rendered"
     audit(s, "clip.rendered", entity_type="clip", entity_id=str(clip.id), quality=report["quality_score"])
     s.commit()
     shutil.rmtree(work, ignore_errors=True)
+    for old in previous:   # versão anterior: apagada se ninguém estiver com ela aberta (senão a limpeza pega depois)
+        if old and Path(old).resolve() not in (out.resolve(), Path(res.thumb).resolve()):
+            try:
+                if Path(old).resolve().is_relative_to(settings.data_dir.resolve()):
+                    Path(old).unlink(missing_ok=True)
+            except OSError:
+                pass
     return clip
 
 

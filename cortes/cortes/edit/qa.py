@@ -32,7 +32,45 @@ def measure(path: Path) -> dict:
 FACELESS_INSERT_S = 3.0
 
 
-def check(path: Path, expected_s: float, vision: dict, signals: dict, captions_count: int) -> dict:
+def checklist(info_duration: float, m: dict, signals: dict, ctx: dict) -> list[dict]:
+    """Critérios mensuráveis do checklist de referência (docs/research/R8: OpusClip/Captions/Submagic). Não muda o
+    Quality Score (que já foi calibrado); é um relatório objetivo por critério. [OBS] = observado no mercado, [DOC] =
+    documentado por alguma ferramenta, [NOSSO] = limite proposto por nós, ainda sem calibração."""
+    words = ctx.get("out_words") or []
+    st = ctx.get("style")
+    out = []
+
+    def add(cid, crit, value, ok, src):
+        out.append({"id": cid, "criterion": crit, "value": value, "ok": ok, "source": src})
+    first = words[0]["s"] if words else None
+    add("C1", "primeira palavra até 0,5 s (máx. 1,0 s)", None if first is None else round(first, 2),
+        first is not None and first <= 1.0, "NOSSO")
+    add("C2", "começa no início de frase", not signals.get("starts_with_context_word", False),
+        not signals.get("starts_with_context_word", False), "OBS")
+    add("C3", "termina no fim de frase", bool(signals.get("ends_with_sentence", True)),
+        bool(signals.get("ends_with_sentence", True)), "OBS")
+    add("C6", "duração 30–90 s (aceita 15–120)", round(info_duration, 1), 15 <= info_duration <= 120, "DOC")
+    if st is not None:
+        add("C11", "≤ 4 palavras por página de legenda, ≤ 2 linhas", st.max_words, st.max_words <= 4, "OBS")
+        add("C14", "letra ≥ 60 px de altura de maiúscula e contorno ≥ 4 px",
+            f"{round(st.size * 0.72)} px / {st.outline_w:g} px", st.size * 0.72 >= 60 and st.outline_w >= 4, "NOSSO")
+    gaps = [b["s"] - a["e"] for a, b in zip(words, words[1:])]
+    worst = round(max(gaps), 2) if gaps else 0.0
+    add("C17", "nenhuma pausa > 0,5 s entre palavras", worst, worst <= 0.5, "DOC")
+    lufs, tp = m.get("lufs"), m.get("true_peak")
+    add("C19", "-14 LUFS ± 1 e pico ≤ -1 dBTP", f"{lufs} LUFS / {tp} dBTP",
+        lufs is not None and abs(lufs + 14) <= 1 and (tp is None or tp <= -1.0), "OBS")
+    add("C13", "legenda dentro da área segura", caption_positions_ok(st), caption_positions_ok(st), "OBS")
+    add("C21", "título e crédito da fonte presentes", bool(ctx.get("title")) and (bool(ctx.get("credit")) or
+                                                                              not ctx.get("credit_required")),
+        bool(ctx.get("title")) and (bool(ctx.get("credit")) or not ctx.get("credit_required")), "OBS")
+    hook = (ctx.get("hook") or "").split()
+    add("C22", "gancho na tela com ≤ 8 palavras e ≤ 3,2 s", len(hook), 0 < len(hook) <= 8, "OBS")
+    return out
+
+
+def check(path: Path, expected_s: float, vision: dict, signals: dict, captions_count: int,
+          ctx: dict | None = None) -> dict:
     info = probe(path)
     m = measure(path)
     issues, score = [], 100.0
@@ -95,7 +133,9 @@ def check(path: Path, expected_s: float, vision: dict, signals: dict, captions_c
         pen(10, "legenda fora da área segura")
     if captions_count == 0:
         pen(20, "sem legendas")
+    cl = checklist(info.duration_s, m, signals, ctx or {})
     return {"quality_score": round(max(0.0, score), 1), "issues": issues, "warnings": warnings,
+            "checklist": cl, "checklist_ok": sum(1 for c in cl if c["ok"]), "checklist_total": len(cl),
             "longest_faceless_s": round(longest, 2), "longest_boxed_s": round(blongest, 2),
             "longest_third_party_s": round(tlongest, 2), "third_party_check": tp.get("status", "não rodou"),
             "measured": m,

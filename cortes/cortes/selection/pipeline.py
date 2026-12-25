@@ -292,7 +292,14 @@ def select_clips(s: Session, asset: MediaAsset, tr: Transcript, router: LLMRoute
                  faceless: list[tuple[float, float]] | None = None) -> Analysis:
     """`faceless`: trechos sem ninguém em cena já conhecidos (testes); None = medir no vídeo."""
     from ..rights import assert_can_process
-    assert_can_process(s, asset, "analyze")  # antes de mandar qualquer trecho para a IA externa
+    decision = assert_can_process(s, asset, "analyze")  # antes de mandar qualquer trecho para a IA externa
+    from ..models import Video
+    from ..rights import _active_licenses
+    from ..clock import utcnow as _now
+    video = s.get(Video, asset.video_id)
+    # transcrição não sai desta máquina se QUALQUER licença ativa do vídeo proibir IA externa (a mais restritiva vale)
+    if decision.license_id is None or any(not l.allow_external_ai for l in _active_licenses(s, video, _now())):
+        router.local_only = True
     cfg = cfg or SelectionConfig()
     t0 = time.perf_counter()
     data = load_transcript(tr)

@@ -23,7 +23,11 @@ from sqlalchemy import desc, func, select
 from sqlalchemy.orm import selectinload
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+import hmac
+
 from .. import quota
+from ..logsafe import redact
+from . import auth
 from ..clock import utcnow
 from ..config import get_settings
 from ..db import audit, session_scope
@@ -40,8 +44,30 @@ PUBLICATION_OFF_MSG = ("Nenhuma publicação foi feita: a publicação externa e
                        "Aprovar só registra a decisão de revisão.")
 DERIVED_OFF_MSG = ("Trend Score desligado: sem a emenda de métricas derivadas da YouTube API "
                    "(CORTES_YT_DERIVED_METRICS=0); exibindo dados da API e cálculos simples")
+RADAR_SORTS = {"avg_views_per_hour": "média de views/hora desde a publicação",
+               "recent_views_per_hour": "views/hora no último intervalo medido",
+               "views_gained": "views ganhas desde a medição anterior", "views": "views totais",
+               "comments": "comentários", "published": "mais recentes"}
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self'; "
        "connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+
+
+# Escritas que só o administrador faz (licenças, canais, usuários, publicação, mídia, manutenção).
+ADMIN_PATHS = ("/api/licenses", "/api/sources", "/api/channels", "/api/users", "/api/storage", "/api/media/ingest",
+               "/api/publications", "/api/alerts", "/api/discover", "/api/trends", "/api/partners/refresh",
+               "/api/jobs")
+# Sufixos que só o administrador aciona: publicar e análise por IA (gasta a cota gratuita do provedor).
+ADMIN_SUFFIXES = ("/publish", "/analyze")
+
+
+def auth_required() -> bool:
+    """Login obrigatório por padrão. CORTES_PANEL_AUTH=0 só é aceito com o painel no loopback (ver cli.cmd_panel)."""
+    return os.environ.get("CORTES_PANEL_AUTH", "1") != "0"
+
+
+def actor_of(request: Request) -> str:
+    u = getattr(request.state, "user", None)
+    return (u or {}).get("username") or "painel"
 
 
 # --------------------------------------------------------------------------- utilitários
@@ -116,8 +142,15 @@ def clip_dict(c: Clip) -> dict:
                    "output_duration_s": ri.get("output_duration_s"), "pauses_removed_s": ri.get("pauses_removed_s"),
                    "rendered_at": ri.get("rendered_at")},
         "has_render": has_render, "has_thumb": has_thumb,
-        "video_url": f"/media/clip/{c.id}/video" if has_render else None,
-        "thumb_url": f"/media/clip/{c.id}/thumb" if has_thumb else None,
+        # ?v= muda a cada render: o navegador não mostra a versão antiga do cache
+        "video_url": f"/media/clip/{c.id}/video?v={ri.get('version') or 0}" if has_render else None,
+        "thumb_url": f"/media/clip/{c.id}/thumb?v={ri.get('version') or 0}" if has_thumb else None,
+        "description": c.description or "", "hashtags": c.hashtags or [], "channel_id": c.channel_id,
+        "editorial_value": bool(c.editorial_value),
+        "edits": {"dirty": bool((c.edits or {}).get("dirty")), "manual_bounds": bool((c.edits or {}).get("manual_bounds")),
+                  "style": (c.edits or {}).get("style"), "caption_fixes": len((c.edits or {}).get("caption_fixes") or [])},
+        "caption_style": ri.get("caption_style"), "render_version": ri.get("version"),
+        "qa_measured": qa.get("measured") or {},
         "reviewed_by": c.reviewed_by, "reviewed_at": iso(c.reviewed_at), "created_at": iso(c.created_at),
     }
 
@@ -125,14 +158,15 @@ def clip_dict(c: Clip) -> dict:
 def job_dict(j: Job) -> dict:
     return {"id": j.id, "kind": j.kind, "status": j.status, "priority": j.priority, "attempts": j.attempts,
             "max_attempts": j.max_attempts, "progress": j.progress, "progress_msg": j.progress_msg,
-            "last_error": _trunc(j.last_error, 2000), "requires": j.requires or [], "lease_owner": j.lease_owner,
+            "last_error": redact(_trunc(j.last_error, 2000)), "requires": j.requires or [], "lease_owner": j.lease_owner,
             "payload": j.payload or {}, "created_at": iso(j.created_at), "updated_at": iso(j.updated_at),
             "run_after": iso(j.run_after), "finished_at": iso(j.finished_at)}
 
 
 class ReviewIn(BaseModel):
     reason: str = Field(default="", max_length=2000)
-    actor: str = Field(default="painel", max_length=100)
+    actor: str = Field(default="painel", max_length=100)   # ignorado com login: vale o usuário da sessão
+    editorial_value: bool | None = None   # aprovação: o corte tem contribuição editorial própria
 
 
 # --------------------------------------------------------------------------- app
@@ -153,6 +187,29 @@ def create_app(extra_hosts: list[str] | None = None) -> FastAPI:
             origin = request.headers.get("origin")
             if origin and urlsplit(origin).netloc != request.headers.get("host", ""):
                 return JSONResponse({"detail": "origem não permitida"}, status_code=403)
+        path = request.url.path
+        if auth_required() and (path.startswith("/api/") or path.startswith("/media/")) \
+                and not path.startswith("/api/auth/") and path not in ("/api/docs", "/api/openapi.json"):
+            token = request.cookies.get(auth.COOKIE)
+            with session_scope() as s:
+                found = auth.resolve(s, token)
+                if found is None:
+                    return JSONResponse({"detail": "faça login"}, status_code=401)
+                user, sess = found
+                request.state.user = {"id": user.id, "username": user.username, "role": user.role}
+                csrf = sess.csrf
+            if path.startswith(("/api/users", "/api/audit")) and request.state.user["role"] != "admin":
+                return JSONResponse({"detail": "só o administrador vê usuários e auditoria"}, status_code=403)
+            if request.method not in ("GET", "HEAD", "OPTIONS"):
+                if not hmac.compare_digest(request.headers.get("x-csrf-token", ""), csrf):
+                    return JSONResponse({"detail": "token CSRF ausente ou inválido"}, status_code=403)
+                need = "admin" if any(path.startswith(p) for p in ADMIN_PATHS) or path.rstrip("/").endswith(ADMIN_SUFFIXES) \
+                    else "reviewer"
+                if auth.ROLES.get(request.state.user["role"], 0) < auth.ROLES[need]:
+                    return JSONResponse({"detail": f"seu papel não permite esta ação (precisa de {need})"},
+                                        status_code=403)
+        elif not auth_required():
+            request.state.user = {"id": 0, "username": "local", "role": "admin"}
         resp = await call_next(request)
         resp.headers.setdefault("Content-Security-Policy", CSP)
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -214,7 +271,7 @@ def create_app(extra_hosts: list[str] | None = None) -> FastAPI:
     # ------------------------------------------------------------------ radar
     @app.get("/api/radar")
     def radar(limit: int = Query(50, ge=1, le=500), min_minutes: float = Query(0.0, ge=0),
-              all_languages: bool = Query(False)) -> dict:
+              all_languages: bool = Query(False), sort: str = Query("avg_views_per_hour")) -> dict:
         now = utcnow()
         derived = derived_enabled()
         with session_scope() as s:
@@ -257,9 +314,15 @@ def create_app(extra_hosts: list[str] | None = None) -> FastAPI:
                                      "components": ts.components or {}} if ts else None)
                 rows.append(row)
             if not derived:
-                rows.sort(key=lambda r: -(r["metrics"].get("avg_views_per_hour") or 0))
+                # ordenação por número bruto ou conta simples (permitido pelo guia oficial, R6 itens a/b)
+                key = sort if sort in RADAR_SORTS else "avg_views_per_hour"
+                if key == "published":
+                    rows.sort(key=lambda r: r["published_at"] or "", reverse=True)
+                else:
+                    rows.sort(key=lambda r: -(r["metrics"].get(key) or 0))
                 rows = rows[:limit]
-        return {"derived_metrics": derived, "note": None if derived else DERIVED_OFF_MSG,
+        return {"derived_metrics": derived, "note": None if derived else DERIVED_OFF_MSG, "sort": sort,
+                "sorts": RADAR_SORTS,
                 "score_label": "métrica própria — não é do YouTube" if derived else None, "videos": rows,
                 "languages": sorted(ok), "hidden_off_language": hidden, "off_language_total": cnt_off}
 
@@ -394,8 +457,8 @@ def create_app(extra_hosts: list[str] | None = None) -> FastAPI:
             rows = s.scalars(q.order_by(desc(Clip.viral_score), desc(Clip.id)).limit(limit)).all()
             return {"publication_enabled": False, "clips": [clip_dict(c) for c in rows]}
 
-    def _review(clip_id: int, body: ReviewIn, new_status: str) -> dict:
-        actor = body.actor.strip() or "painel"
+    def _review(request: Request, clip_id: int, body: ReviewIn, new_status: str) -> dict:
+        actor = actor_of(request) if auth_required() else (body.actor.strip() or "painel")
         reason = body.reason.strip()
         if new_status == "rejected" and not reason:
             raise HTTPException(422, "informe o motivo da rejeição")
@@ -410,8 +473,12 @@ def create_app(extra_hosts: list[str] | None = None) -> FastAPI:
                 # aprendizado por fonte: só conta na mudança de status (clicar de novo não infla a nota)
                 asset = s.get(MediaAsset, c.media_id) if c.media_id else None
                 on_clip_reviewed(s, asset.source_id if asset else None, approved=new_status == "approved")
+            if (c.edits or {}).get("dirty") and new_status == "approved":
+                raise HTTPException(409, "o corte mudou depois do último render: renderize antes de aprovar")
             c.status = new_status
             c.reviewed_by, c.reviewed_at = actor, utcnow()
+            if new_status == "approved" and body.editorial_value is not None:
+                c.editorial_value = bool(body.editorial_value)
             c.reject_reason = reason if new_status == "rejected" else ""
             audit(s, f"clip.{'approved' if new_status == 'approved' else 'rejected'}", entity_type="clip",
                   entity_id=c.id, actor=actor, previous_status=prev, reason=reason, via="painel",
@@ -421,13 +488,13 @@ def create_app(extra_hosts: list[str] | None = None) -> FastAPI:
         return out
 
     @app.post("/api/clips/{clip_id}/approve")
-    def approve(clip_id: int, body: ReviewIn) -> dict:
-        clip = _review(clip_id, body, "approved")
+    def approve(request: Request, clip_id: int, body: ReviewIn) -> dict:
+        clip = _review(request, clip_id, body, "approved")
         return {"ok": True, "published": False, "message": "Corte aprovado. " + PUBLICATION_OFF_MSG, "clip": clip}
 
     @app.post("/api/clips/{clip_id}/reject")
-    def reject(clip_id: int, body: ReviewIn) -> dict:
-        clip = _review(clip_id, body, "rejected")
+    def reject(request: Request, clip_id: int, body: ReviewIn) -> dict:
+        clip = _review(request, clip_id, body, "rejected")
         return {"ok": True, "published": False, "message": "Corte rejeitado.", "clip": clip}
 
     @app.get("/api/clips/{clip_id}/audit")
@@ -473,6 +540,9 @@ def create_app(extra_hosts: list[str] | None = None) -> FastAPI:
         ext = Path(raw or "").suffix.lower()
         mt = {".png": "image/png", ".webp": "image/webp"}.get(ext, "image/jpeg")
         return _clip_file(clip_id, "thumb_path", mt)
+
+    from .ops import router as ops_router
+    app.include_router(ops_router)
 
     # ------------------------------------------------------------------ SPA
     @app.get("/", include_in_schema=False)

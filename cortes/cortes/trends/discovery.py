@@ -128,6 +128,9 @@ def simple_metrics(video: Video, now: datetime) -> dict:
         prev = snaps[-2]
         out["views_gained"] = last.views - prev.views
         out["interval_h"] = round((last.taken_at - prev.taken_at).total_seconds() / 3600, 2)
+        # views ganhas por hora no último intervalo (subtração e divisão: "increase in views" do guia oficial)
+        if out["interval_h"] >= 0.25:
+            out["recent_views_per_hour"] = round(out["views_gained"] / out["interval_h"], 1)
     if video.published_at:
         age_h = max((last.taken_at - video.published_at).total_seconds() / 3600, 0.25)
         out["avg_views_per_hour"] = round(last.views / age_h, 1)

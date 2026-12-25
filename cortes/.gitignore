@@ -13,3 +13,4 @@ __pycache__/
 
 # modelo de identidade (38,7 MB): baixar conforme assets/models/README.md
 assets/models/face_recognition_sface_*.onnx
+logs/

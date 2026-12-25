@@ -24,9 +24,30 @@ def env(tmp_path, monkeypatch):
     return {"url": url, "data": data, "tmp": tmp_path}
 
 
+ADMIN = {"username": "admin", "password": "SenhaForte123"}
+
+
+def setup_code(c: TestClient) -> str:
+    """Código de primeiro acesso: gerado ao consultar o estado e gravado em data/setup-token.txt."""
+    from cortes.api.auth import setup_token_path
+    c.get("/api/auth/state")
+    return setup_token_path().read_text(encoding="utf-8").strip()
+
+
+def login_client(app=None, creds=ADMIN, setup=True) -> TestClient:
+    c = TestClient(app or create_app())
+    body = dict(creds)
+    if setup:
+        body["setup_code"] = setup_code(c)
+    r = c.post("/api/auth/setup" if setup else "/api/auth/login", json=body)
+    assert r.status_code == 200, r.text
+    c.headers["X-CSRF-Token"] = r.json()["csrf"]
+    return c
+
+
 @pytest.fixture
 def client(env):
-    return TestClient(create_app())
+    return login_client()
 
 
 def _seed_videos(url, derived_scores: bool = False):
@@ -161,7 +182,8 @@ def test_approve_reject_flow_with_audit(client, env):
     body = r.json()
     assert body["published"] is False and "desativada" in body["message"]
     assert body["clip"]["status"] == "approved" and body["clip"]["reject_reason"] == ""
-    assert body["clip"]["reviewed_by"] == "helder"
+    # com login, o autor é o usuário da sessão (o "actor" do corpo não vale: não dá para assinar por outro)
+    assert body["clip"]["reviewed_by"] == "admin"
 
     with session_scope(env["url"]) as s:
         c = s.get(Clip, cid)
@@ -169,7 +191,7 @@ def test_approve_reject_flow_with_audit(client, env):
         ev = s.scalars(select(AuditEvent).where(AuditEvent.entity_type == "clip", AuditEvent.entity_id == str(cid))
                        .order_by(AuditEvent.id)).all()
     assert [e.action for e in ev] == ["clip.rejected", "clip.approved"]
-    assert ev[0].actor == "helder" and ev[0].details["reason"] == "fora de contexto"
+    assert ev[0].actor == "admin" and ev[0].details["reason"] == "fora de contexto"
     assert ev[1].details["previous_status"] == "rejected" and ev[1].details["published"] is False
     assert len(client.get(f"/api/clips/{cid}/audit").json()["events"]) == 2
 
@@ -232,7 +254,7 @@ def test_range_request_inside_data_dir(client, env):
     t = client.get(f"/media/clip/{cid}/thumb")
     assert t.status_code == 200 and t.headers["content-type"] == "image/jpeg"
     c = client.get("/api/clips").json()["clips"][0]
-    assert c["has_render"] and c["video_url"] == f"/media/clip/{cid}/video"
+    assert c["has_render"] and c["video_url"] == f"/media/clip/{cid}/video?v=0"
 
 
 # --------------------------------------------------------------------------- SPA

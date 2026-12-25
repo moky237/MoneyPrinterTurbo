@@ -7,6 +7,7 @@
   <title>Cortes — painel</title>
   <link rel="stylesheet" href="/static/style.css">
   <script src="/static/app.js" defer></script>
+  <script src="/static/ops.js" defer></script>
 </head>
 <body>
   <header class="topbar">
@@ -18,9 +19,6 @@
       </div>
     </div>
     <div class="topbar-right">
-      <label class="actor">Revisor
-        <input id="actor" type="text" maxlength="100" autocomplete="off" spellcheck="false">
-      </label>
       <span id="refresh-state" class="muted small" aria-live="polite"></span>
     </div>
   </header>
@@ -29,14 +27,19 @@
     <strong>Publicação externa desativada nesta fase.</strong>
     Aprovar um corte só registra a decisão de revisão; nada é enviado a nenhuma rede.
   </div>
+  <div id="alerts" class="alerts" aria-live="polite"></div>
 
   <nav class="tabs" role="tablist" aria-label="Seções do painel">
     <a role="tab" href="#visao" data-tab="visao">Visão geral</a>
     <a role="tab" href="#radar" data-tab="radar">Radar</a>
     <a role="tab" href="#fontes" data-tab="fontes">Fontes</a>
     <a role="tab" href="#assuntos" data-tab="assuntos">Assuntos</a>
+    <a role="tab" href="#midia" data-tab="midia">Mídia</a>
     <a role="tab" href="#cortes" data-tab="cortes">Cortes</a>
+    <a role="tab" href="#publicacoes" data-tab="publicacoes">Publicações</a>
+    <a role="tab" href="#parceiros" data-tab="parceiros">Parceiros</a>
     <a role="tab" href="#tarefas" data-tab="tarefas">Tarefas</a>
+    <a role="tab" href="#admin" data-tab="admin">Canais e admin</a>
   </nav>
 
   <main id="main">
@@ -44,8 +47,12 @@
     <section id="tab-radar" class="tab" role="tabpanel" hidden></section>
     <section id="tab-fontes" class="tab" role="tabpanel" hidden></section>
     <section id="tab-assuntos" class="tab" role="tabpanel" hidden></section>
+    <section id="tab-midia" class="tab" role="tabpanel" hidden></section>
     <section id="tab-cortes" class="tab" role="tabpanel" hidden></section>
+    <section id="tab-publicacoes" class="tab" role="tabpanel" hidden></section>
+    <section id="tab-parceiros" class="tab" role="tabpanel" hidden></section>
     <section id="tab-tarefas" class="tab" role="tabpanel" hidden></section>
+    <section id="tab-admin" class="tab" role="tabpanel" hidden></section>
   </main>
 
   <div id="toasts" class="toasts" aria-live="polite"></div>

@@ -120,6 +120,9 @@ class License(Base):
     media_origin: Mapped[str] = mapped_column(Text, default="")  # como o arquivo é obtido (ex.: Drive do criador)
     content_id_allowlisted: Mapped[bool] = mapped_column(Boolean, default=False)
     people_consent: Mapped[bool] = mapped_column(Boolean, default=False)  # imagem/voz de quem aparece
+    # A transcrição pode ir para IA EXTERNA (Gemini gratuito usa os dados para melhorar produtos, R7)? Material
+    # inédito de parceiro: desmarcar -> só modelo local.
+    allow_external_ai: Mapped[bool] = mapped_column(Boolean, default=True)
     valid_from: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     valid_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
@@ -235,6 +238,25 @@ class TopicSnapshot(Base):
     details: Mapped[dict] = mapped_column(JSON, default=dict)
 
 
+class ExternalSignal(Base):
+    """Sinal de tendência de fonte FORA do YouTube (Wikipedia, Google Trends RSS, top de podcasts).
+
+    Indicador independente: pode ter nota e histórico longo (dado CC0 / feed público), mas NUNCA é misturado com
+    dados da YouTube API na mesma conta (guia oficial: "Merge or combine YouTube API data with any other data" é
+    proibido). O painel mostra em seção própria, com o aviso "não é do YouTube"."""
+    __tablename__ = "external_signals"
+    __table_args__ = (Index("ix_ext_key_time", "source", "key", "taken_at"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    source: Mapped[str] = mapped_column(String(24))      # wikipedia | gtrends | apple_podcasts
+    key: Mapped[str] = mapped_column(String(200))        # forma normalizada
+    label: Mapped[str] = mapped_column(String(300))
+    value: Mapped[float] = mapped_column(Float, default=0.0)   # views do dia, tráfego aproximado, posição
+    kind: Mapped[str] = mapped_column(String(16), default="topic")  # topic | person | podcast
+    url: Mapped[str] = mapped_column(Text, default="")
+    details: Mapped[dict] = mapped_column(JSON, default=dict)
+    taken_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
 # --------------------------------------------------------------------------- produção (Fase 3/4)
 class MediaAsset(Base):
     """Arquivo audiovisual AUTORIZADO que entrou no sistema (nunca baixado do YouTube)."""
@@ -312,7 +334,8 @@ class Clip(Base):
     judge: Mapped[dict] = mapped_column(JSON, default=dict)      # 2ª avaliação independente
     judge_score: Mapped[float | None] = mapped_column(Float, nullable=True)
     duplicate_of: Mapped[int | None] = mapped_column(ForeignKey("clips.id"), nullable=True)
-    # candidate | selected | rejected | approved | rendered | failed
+    # candidate | selected | rejected | approved | rendered | failed | superseded
+    # (renderizar de novo volta para "rendered": o conteúdo mudou e precisa de nova aprovação)
     status: Mapped[str] = mapped_column(String(16), default="candidate")
     reject_reason: Mapped[str] = mapped_column(Text, default="")
     render_path: Mapped[str] = mapped_column(Text, default="")
@@ -322,7 +345,110 @@ class Clip(Base):
     qa: Mapped[dict] = mapped_column(JSON, default=dict)
     reviewed_by: Mapped[str] = mapped_column(String(100), default="")
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # Texto da publicação (editável no painel). Dado nosso; vai para a rede junto com o crédito da licença.
+    description: Mapped[str] = mapped_column(Text, default="")
+    hashtags: Mapped[list] = mapped_column(JSON, default=list)
+    # Edições manuais: {"caption_fixes": [{"s": seg_fonte, "from": "...", "to": "..."}], "style": "preset",
+    #  "manual_bounds": bool, "dirty": bool (mudou depois do último render)}
+    edits: Mapped[dict] = mapped_column(JSON, default=dict)
+    # Marcado por um humano na aprovação: o corte tem contribuição editorial própria (exigido p/ canal monetizado)
+    editorial_value: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+# --------------------------------------------------------------------------- publicação (Fase 5)
+class Publication(Base):
+    """Um envio de UM corte para UMA rede de UM canal (fila independente por rede).
+
+    Estados: scheduled -> sending -> done | uncertain (resposta perdida: nunca reenviar sem conferir) |
+    in_service (o serviço vai tentar de novo) | failed (nova tentativa com espera) | gave_up | blocked (trava de
+    direitos) | cancelled | simulated (publicação real desligada: registrou o que SERIA enviado, nada saiu).
+    "sending" é também a REIVINDICAÇÃO atômica do worker (UPDATE ... WHERE status=anterior): dois workers nunca
+    pegam a mesma linha. maybe_live = houve POST sem falha definitiva (pode estar no ar): nada reenvia nem reagenda
+    sem um humano confirmar no painel.
+    """
+    __tablename__ = "publications"
+    __table_args__ = (UniqueConstraint("clip_id", "channel_id", "platform"),
+                      Index("ix_pub_due", "platform", "status", "scheduled_at"))
+    id: Mapped[int] = mapped_column(primary_key=True)
+    clip_id: Mapped[int] = mapped_column(ForeignKey("clips.id"))
+    channel_id: Mapped[int] = mapped_column(ForeignKey("channels.id"))
+    platform: Mapped[str] = mapped_column(String(16))
+    status: Mapped[str] = mapped_column(String(16), default="scheduled")
+    scheduled_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    title: Mapped[str] = mapped_column(Text, default="")
+    description: Mapped[str] = mapped_column(Text, default="")
+    hashtags: Mapped[list] = mapped_column(JSON, default=list)
+    credit: Mapped[str] = mapped_column(Text, default="")
+    monetized: Mapped[bool] = mapped_column(Boolean, default=False)
+    request_id: Mapped[str] = mapped_column(String(64), default="")  # gerado ANTES do envio (idempotência)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    last_error: Mapped[str] = mapped_column(Text, default="")
+    post_url: Mapped[str] = mapped_column(Text, default="")
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)   # hora do envio (limites por dia/mês)
+    maybe_live: Mapped[bool] = mapped_column(Boolean, default=False)
+    rights: Mapped[dict] = mapped_column(JSON, default=dict)        # última decisão da trava (motivos/avisos)
+    history: Mapped[list] = mapped_column(JSON, default=list)       # [{at, event, detail}]
+    created_by: Mapped[str] = mapped_column(String(100), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class Alert(Base):
+    """Alerta operacional (direitos, cota, disco, falhas). Alerta de direitos pausa o canal automaticamente."""
+    __tablename__ = "alerts"
+    __table_args__ = (Index("ix_alert_open", "resolved_at", "severity"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    kind: Mapped[str] = mapped_column(String(32))          # copyright | license_revoked | quota | disk | publish
+    severity: Mapped[str] = mapped_column(String(8), default="warn")  # info | warn | crit
+    message: Mapped[str] = mapped_column(Text)
+    entity_type: Mapped[str] = mapped_column(String(50), default="")
+    entity_id: Mapped[str] = mapped_column(String(100), default="")
+    details: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    resolved_by: Mapped[str] = mapped_column(String(100), default="")
+
+
+# --------------------------------------------------------------------------- parceiros (descoberta comercial)
+class PartnerLead(Base):
+    """Criador que PODE ser parceiro comercial. Só dados públicos permitidos; nenhum contato automático.
+
+    status: new | shortlisted | contacted (marcado à mão) | dismissed."""
+    __tablename__ = "partner_leads"
+    __table_args__ = (UniqueConstraint("source_id"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    source_id: Mapped[int] = mapped_column(ForeignKey("sources.id"))
+    status: Mapped[str] = mapped_column(String(16), default="new")
+    facts: Mapped[dict] = mapped_column(JSON, default=dict)       # fatos brutos usados (com data da coleta)
+    reasons: Mapped[list] = mapped_column(JSON, default=list)     # justificativas em texto
+    flags: Mapped[list] = mapped_column(JSON, default=list)       # podcast, longos_frequentes, sem_cortes...
+    notes: Mapped[str] = mapped_column(Text, default="")
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+# --------------------------------------------------------------------------- acesso ao painel
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    username: Mapped[str] = mapped_column(String(64), unique=True)
+    password_hash: Mapped[str] = mapped_column(String(200))   # pbkdf2_sha256$iter$salt$hash
+    role: Mapped[str] = mapped_column(String(16), default="admin")  # admin | reviewer | viewer
+    disabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class PanelSession(Base):
+    __tablename__ = "panel_sessions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)   # sha256 do token; o token só vai no cookie
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    csrf: Mapped[str] = mapped_column(String(64), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime)
 
 
 class LLMCall(Base):

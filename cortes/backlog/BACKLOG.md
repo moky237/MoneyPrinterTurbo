@@ -34,16 +34,21 @@ Testes: `tests/test_rights.py` (12). Riscos: regra de "valor editorial" depende 
 ### FND-07 CLI de operação — `done` · P1
 Critérios: init-db, canais, fontes, licenças, rights-check, discover, radar, jobs, worker; saída UTF-8 no Windows. Testes: smoke manual em banco temporário (registrado em PROGRESS).
 
-### FND-08 Migrações com Alembic — `todo` · P1
-Dep.: FND-03. Critérios: `alembic upgrade head` cria o mesmo esquema em SQLite e Postgres; migração de teste. Riscos: tipos JSON/DateTime.
+### FND-08 Migrações com Alembic — `done` (SQLite) · P1
+`alembic.ini` + `migrations/` (baseline 0001 explícito, `render_as_batch` p/ SQLite). `init_db`: banco novo → upgrade;
+banco antigo → stamp (ADR-024). Teste `test_migrations_match_models` (migrações == modelos) e de stamp. Banco real
+marcado em 0001 (cópia antes: `cortes.antes-alembic.db`). Falta: rodar contra Postgres (só na VPS, INF-01).
 
 ### FND-09 Agregados anônimos para calibração antes do expurgo de 30 dias — `todo` · P2
 Dep.: DISC-03. Critérios: agregados sem id de vídeo de terceiros; teste prova que nada por vídeo sobrevive ao TTL.
 
 ### FND-10 Gestão de disco: pasta de dados fora do C:, limpeza de temporários, cota de disco — `partial` · P0
 Feito: `cortes/storage.py` + teste; `CORTES_DATA_DIR=E:/cortes-data`; a ingestão checa espaço livre antes de copiar e
-aceita referência no lugar (`--in-place`); `add_missing_columns` (migração aditiva) no `init_db`. Falta: agendar a
-limpeza de temporários e uma cota de disco por tipo (renders antigos). Alternativas de armazenamento: docs/10.
+aceita referência no lugar (`--in-place`). Sessão 4: `maintenance.py` — retenção (render de rejeitado > 7 dias, versões
+antigas órfãs, tmp > 24 h; nunca mídia de origem nem nada fora do data_dir, teste com arquivo fora), limite
+`CORTES_DATA_MAX_GB` com alerta, uso por pasta no painel, limpeza simulada/real pelo painel e tarefa diária.
+Renders com versão no nome (o player do painel segura o arquivo antigo no Windows). Status: `done` exceto mover a
+mídia para outro disco (INF-04, decisão do usuário). Alternativas de armazenamento: docs/10.
 Critérios: recusa iniciar tarefa de mídia se o espaço livre < limite; limpeza de temporários > N h; teste com pasta temporária.
 Riscos: disco atual 99% cheio.
 
@@ -83,7 +88,10 @@ Console os limites dos baldes `search` e `stats` (o código usa 100 e 10 000).
 
 ### DISC-08 Agendamento recorrente — `partial` · P1
 `trends/periodic.py` + `cli tick`: chaves idempotentes por janela (due 15 min, sources 60, auto 360, purge 1440).
-Falta: registrar no Agendador do Windows ou na VPS (decisão de operação; não registrado sem autorização).
+Sessão 4: `scripts/agendador.ps1` (só mostra o plano; registra com `-Registrar`) + `scripts/tick.cmd` (tick + `worker
+--drain` com trava de instância única); `cli schedule-plan` simula tarefas/dia e cota por balde com os números do
+banco (real: stats 288/9.000, geral 20/9.000, busca 12/90 por dia). Tarefas de publicação só entram na fila quando há
+envio vencido. Falta: o usuário autorizar o registro (`-Registrar`).
 
 ### DISC-09 Assuntos e personalidades em ascensão — `done` (código) · P1
 `trends/topics.py`: termos de títulos recentes, exige ≥ 2 canais, momentum, crescimento, saturação, marca "cedo"
@@ -101,7 +109,17 @@ manuais; expande pelos canais em destaque das melhores (channelSections). Exige 
 ### DISC-12 Canais pequenos viralizando — `done` · P1
 `small_channel_viral` (< 50 mil inscritos e ≥ 3× a linha de base) nas métricas e bônus na nota do candidato.
 
+### DISC-16 Indicador próprio de assuntos com fontes externas + ordenação por contas simples — `done` · P0
+ADR-021 / R6. `trends/external.py`: Google Trends RSS BR e top de podcasts da Apple BR funcionando (coleta real em
+2026-12-25: 10 assuntos, 100 podcasts); Wikimedia responde 403 sem contato no User-Agent (falta `CORTES_HTTP_CONTACT`,
+decisão do usuário). Nota própria = posição na fonte + momento contra a nossa série; seção separada no painel com o
+aviso "não é do YouTube". Termos externos podem virar busca no YouTube (`state.external_searches`). Radar sem emenda
+ordena por média de views/h, views/h recentes, views ganhas, views, comentários ou data (permitido pelo guia oficial).
+
 ### DISC-13 Emenda de métricas derivadas do YouTube — `blocked` · P0 (para o radar autônomo completo)
+Atualizado em 2026-12-25 (R6): existe caminho formal desde 2026-06-01 (Developer Policies III.L, formulário de
+auditoria, Seção 5 "Analytics & Reporting"; aceita pessoa física; pede política de privacidade publicada, página com
+link para ela, capturas/screencast do painel e "significant independent value"). Prazo/custo/chance: NÃO CONFIRMADOS.
 Bloqueio: decisão e pedido do usuário (formulário de auditoria, caso "Analytics & Reporting"). Afeta DISC-02, 09,
 10, 11, 12 em produção. Até lá: `CORTES_YT_DERIVED_METRICS=0`, radar com dados brutos.
 
@@ -185,16 +203,29 @@ Hoje assuntos são termos; juntar variações ("Milei", "Javier Milei") com embe
   vídeo; SHA-256 de mídia. Falta: pHash e duplicados entre vídeos diferentes.
 
 ## Épico PUB — Operação (Fase 5)
-- **PUB-01** Tabela `publications` + adaptador Upload-Post (porta de `auto/postagem.py`, sem editá-lo) — `todo` P0.
-- **PUB-02** Checagem de direitos no envio + limites por canal/rede — `todo` P0 (a trava existe; falta o envio).
-- **PUB-03** Títulos/descrições/hashtags/crédito — `partial` P1 (título, hook e alternativas já gerados).
-- **PUB-04** Alertas e pausa automática em strike — `todo` P1.
-- **CPY-04** Job de revogação — `todo` P1.
+- **PUB-01** Tabela `publications` + adaptador Upload-Post — `done` (simulado; envio real NÃO testado) P0. ADR-023.
+  `publishing/uploadpost.py` (padrões copiados de `app/services/upload_post.py` e `auto/postagem.py`, sem importar nem
+  alterar) e `publishing/queue.py`: filas por rede, agendamento, retentativas com espera exponencial, idempotência
+  (único por corte/canal/rede + request_id antes do envio + "sending" antes do POST), incerto nunca reenviado sem
+  conferir. Testado com `httpx.MockTransport` (dublê): cabeçalho Apikey, request_id no formulário, sucesso, timeout →
+  incerto → conferência sem reenvio. Envio REAL ao Upload-Post: nunca feito (publicação desligada).
+- **PUB-02** Direitos no envio + limites — `done` P0. Trava na criação e de novo antes do envio; corte aprovado e sem
+  edição posterior; por canal/rede/dia, intervalo mínimo, cota mensal configurável.
+- **PUB-03** Títulos/descrições/hashtags/crédito — `done` P1. Editáveis no painel; montagem por rede com limites
+  (TikTok/Instagram: legenda única; YouTube: título 100 + descrição); crédito da licença sempre incluído.
+- **PUB-04** Alertas e pausa automática — `done` P1. Erro com cara de reivindicação/strike → canal pausado + alerta
+  crítico; registro manual de reivindicação pelo painel; despausar exige motivo.
+- **CPY-04** Revogação — `done` P1. Revogar cancela a fila da licença e lista o que já saiu (alerta crítico).
+- **PART-01** Possíveis parceiros — `done` P1. ADR-026. Fatos e critérios, sem nota; painel com link, nicho,
+  frequência, justificativa, status/notas manuais; nenhum contato automático. Real (cópia do banco): 8 criadores.
 - **UI-01** API FastAPI local — `done` P0 (`cortes/api/app.py`, 13 testes, ADR-013).
-- **UI-02** Painel — `partial` P0. Feito: visão geral (contagens, cota, IA, recursos, workers), radar com gráfico de
-  crescimento, fontes, assuntos, cortes com preview, notas, justificativa, QA e aprovar/rejeitar, tarefas. Falta:
-  ajuste de timestamps e legendas, cadastrar licença e promover fonte pelo painel, calendário, login (antes de
-  qualquer acesso fora do 127.0.0.1).
+- **UI-02** Painel — `done` P0 (sessão 4). Login (ADR-022); mídia (pasta de entrada, dar entrada, transcrever,
+  analisar); cortes com filtros (status, nicho, fonte, assunto, texto, QA) e editor (prévia renderizada + origem,
+  bordas com "posição do vídeo", transcrição clicável, título/gancho/descrição/hashtags, correção de legenda palavra
+  por palavra, estilo, canal, enquadramento, renderizar de novo, aprovar com "valor editorial", agendar publicação);
+  publicações; parceiros; assuntos externos; fontes + licenças (com arquivo de evidência e revogação); canais (estilo
+  de legenda, contas, limites, despausar, reivindicação), usuários, disco e auditoria; tarefas com cancelar/repetir e
+  "rodar agora". O painel inicia o worker junto. Falta: calendário visual de publicações.
 
 ## Épico ANL — Otimização (Fase 6)
 - **ANL-01** Coleta de métricas (YouTube Analytics, Upload-Post, IG Insights) — `todo` P0 (precisa de OAuth dos canais).
@@ -205,8 +236,13 @@ Hoje assuntos são termos; juntar variações ("Milei", "Javier Milei") com embe
   estimado por chamada já existem).
 
 ## Épico SEC / INF — transversais
-- **SEC-01..07** ver docs/12 — `todo`. Feito nesta fase: conteúdo externo como não confiável (SEL-06), segredos só em
-  `.env` ignorado pelo git, painel só local com CSRF/CSP/Host.
+- **SEC-01..07** ver docs/12 — `partial`. Feito: conteúdo externo como não confiável (SEL-06), segredos só em `.env`
+  ignorado pelo git, painel com login/papéis/CSRF por sessão/CSP/Host (ADR-022), auditoria com o usuário da sessão,
+  filtro que tira chaves/tokens/senhas de todo log (`logsafe.py`, depois do vazamento pelo log do httpx), chave do
+  YouTube e do Upload-Post só em cabeçalho. Revisão independente de segurança: ver PROGRESS (sessão 4).
+- **LLM-02** Cadeia de IA gratuita com fallback — `done` P1. ADR-025 / R7. Groq, OpenRouter, Cloudflare, llama.cpp
+  (Vulkan) e Ollama; provedor sem chave fica fora; teto local por provedor; limite de tamanho; `gemini-3.5-flash`
+  bloqueado no código; licença decide se a transcrição pode sair da máquina. Chaves gratuitas: decisão do usuário.
 - **INF-01** Docker Compose da VPS (postgres, api, worker-vps) — `todo` P1.
 - **INF-02** Protocolo HTTP para workers remotos (mesma semântica de lease) — `todo` P1. Incluir: lease calculado com o relógio do servidor/banco (`func.now()`), não do worker, para tolerar diferença de relógio entre máquinas (achado da revisão de 2026-12-24).
 - **INF-03** Conferir PyTorch/CUDA compatível com sm_61 antes de instalar pyannote/WhisperX — `todo` P1.

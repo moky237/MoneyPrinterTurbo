@@ -12,7 +12,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from . import jobs as jobq
 from . import rights
@@ -101,6 +101,7 @@ def cmd_license_add(a) -> None:
             evidence=a.evidence or (str(Path(a.evidence_file).resolve()) if a.evidence_file else ""),
             evidence_sha256=ev_hash, media_origin=a.media_origin, content_id_allowlisted=a.content_id_allowlisted,
             people_consent=a.people_consent, notes=a.notes, created_by=a.actor,
+            allow_external_ai=a.allow_external_ai,
             valid_until=parse_valid_until(a.valid_until) if a.valid_until else None)
         s.add(lic); s.flush()
         audit(s, "license.create", "license", lic.id, actor=a.actor, source_id=a.source_id, type=a.type)
@@ -310,8 +311,79 @@ def cmd_worker(a) -> None:
     from .worker import WorkerRunner
     kinds = a.kinds.split(",") if a.kinds else list(HANDLERS)
     r = WorkerRunner({k: HANDLERS[k] for k in kinds}, capabilities=a.caps.split(",") if a.caps else [])
+    if a.drain:
+        # agendador: processa o que está vencido e sai. Trava de instância única: dois disparos seguidos do
+        # Agendador não rodam dois workers de mídia ao mesmo tempo (o lease da fila já impede tarefa duplicada).
+        from .singleton import SingleInstance
+        with SingleInstance("worker-drain") as got:
+            if not got:
+                print("outro worker --drain já está rodando; saindo")
+                return
+            n = 0
+            r._register()
+            while n < a.max_jobs and r.run_once():
+                n += 1
+            print(f"worker {r.worker_id}: {n} tarefa(s) processada(s)")
+        return
     print(f"worker {r.worker_id} caps={r.capabilities} kinds={kinds}")
     r.run_forever()
+
+
+def cmd_user_add(a) -> None:
+    """Cria usuário do painel pelo terminal (recuperação de acesso). A senha é pedida sem eco."""
+    import getpass
+    from .api.auth import create_user
+    pw = getpass.getpass("senha: ")
+    with session_scope() as s:
+        u = create_user(s, a.username, pw, a.role)
+        audit(s, "user.created", entity_type="user", entity_id=u.id, actor=a.actor, role=u.role, via="cli")
+    print(f"usuário {a.username} ({a.role}) criado")
+
+
+def cmd_schedule_plan(a) -> None:
+    """Valida o agendamento ANTES de ligar: execuções por dia, cota estimada por balde com os números reais do banco,
+    concorrência e o que acontece em falha. Não chama nenhuma API."""
+    import math
+    from . import quota
+    from .models import DiscoveryProfile, Source, Video
+    from .trends.periodic import PER_PLATFORM, PERIODIC, PLATFORMS
+    with session_scope() as s:
+        tracked = s.scalar(select(func.count(Video.id)).where(Video.next_poll_at.is_not(None))) or 0
+        monitored = s.scalar(select(func.count(Source.id)).where(Source.monitored.is_(True))) or 0
+        profs = s.scalars(select(DiscoveryProfile).where(DiscoveryProfile.active.is_(True))).all()
+        now = utcnow()
+        used = {b: quota.used(s, b, now) for b in quota.BUCKETS}
+    runs = {k: 1440 // m for k, (m, _) in PERIODIC.items()}
+    # estimativas por execução (pior caso, com os números atuais do banco)
+    est = {"youtube.stats": runs["discover.due"] * math.ceil(tracked / 50),
+           "youtube.data.default": runs["discover.sources"] * monitored * 1
+           + runs["discover.auto"] * sum(len(p.trending_categories or []) + math.ceil(p.profile_channels_per_run / 50)
+                                         + 2 for p in profs),
+           "youtube.search": runs["discover.auto"] * sum(p.searches_per_run + int((p.state or {}).get(
+               "external_searches", 0) or 0) for p in profs)}
+    rows = []
+    for b, n in est.items():
+        lim = quota._limit(quota.BUCKETS[b])
+        usable = int(lim * (1 - quota.BUCKETS[b].reserve_pct))
+        rows.append({"balde": b, "estimado_dia": n, "limite": lim, "utilizavel_sem_reserva": usable,
+                     "usado_hoje": used.get(b, 0), "ok": n <= usable})
+    _p({"intervalo_do_agendador_min": a.interval_min,
+        "tarefas_por_dia": {**runs, **{f"{k}:{p}": 1440 // m for k, (m, _) in PER_PLATFORM.items() for p in PLATFORMS}},
+        "base": {"videos_acompanhados": tracked, "fontes_monitoradas": monitored, "perfis_ativos": len(profs)},
+        "cota_estimada": rows,
+        "concorrencia": "tick só enfileira com chave idempotente por janela (2 disparos na mesma janela não "
+                        "duplicam); worker --drain tem trava de instância única; o lease da fila impede que 2 workers "
+                        "peguem a mesma tarefa; a cota é reservada antes de cada chamada (atômico).",
+        "falhas": "tarefa com erro volta com espera exponencial (30 s → 1 h), até 3 tentativas para as periódicas; "
+                  "cota esgotada para a descoberta até o dia seguinte (horário do Pacífico) sem perder dados; "
+                  "PC desligado: o lease expira e a tarefa volta para a fila no próximo disparo.",
+        "aviso": None if all(r["ok"] for r in rows) else "estimativa acima do limite: aumente os intervalos"})
+
+
+def cmd_cleanup(a) -> None:
+    from .maintenance import cleanup
+    with session_scope() as s:
+        _p(cleanup(s, dry_run=not a.apply))
 
 
 def cmd_panel(a) -> None:
@@ -325,19 +397,46 @@ def cmd_panel(a) -> None:
     except ValueError:
         pass
     if not loopback:
-        print(f"AVISO: o painel vai escutar em {a.host}, fora do loopback. Ele não tem autenticação nem TLS: "
+        print(f"AVISO: o painel vai escutar em {a.host}, fora do loopback. Tem login, mas não tem TLS: "
               "use só numa rede privada (ex.: Tailscale) e nunca exposto à internet.", file=sys.stderr)
+    import os
+    if os.environ.get("CORTES_PANEL_AUTH", "1") == "0" and not loopback:
+        print("ERRO: CORTES_PANEL_AUTH=0 só é aceito com o painel no loopback.", file=sys.stderr)
+        sys.exit(2)
     init_db()
+    from .api import auth as _auth
+    with session_scope() as s:
+        code = _auth.ensure_setup_token(s)
+    if code:
+        print(f"primeiro acesso: crie o administrador em http://127.0.0.1:{a.port}/ com o código {code} "
+              f"(também em {_auth.setup_token_path()})")
+    hosts = [h.strip() for h in (a.allowed_host or "").split(",") if h.strip()]
+    if not loopback and a.host not in ("0.0.0.0", "::"):
+        hosts.append(a.host)
+    worker = None
+    if not a.no_worker:
+        # worker em processo separado: o painel opera tudo (transcrever/analisar/renderizar/publicar) sem terminal
+        import subprocess
+        worker = subprocess.Popen([sys.executable, "-m", "cortes.cli", "--actor", "painel", "worker"],
+                                  cwd=str(Path(__file__).resolve().parent.parent))
+        print(f"worker iniciado (pid {worker.pid})")
     print(f"painel em http://{a.host}:{a.port}/  (Ctrl+C para parar; publicação externa desativada)")
-    uvicorn.run(create_app(extra_hosts=[] if loopback else [a.host]), host=a.host, port=a.port, log_level="warning")
+    try:
+        # proxy_headers=False: não confiar em X-Forwarded-For (um processo local escolheria o IP do cliente,
+        # furando o bloqueio de login e o teste de loopback do primeiro acesso)
+        uvicorn.run(create_app(extra_hosts=hosts), host=a.host, port=a.port, log_level="warning",
+                    proxy_headers=False, forwarded_allow_ips="")
+    finally:
+        if worker is not None and worker.poll() is None:
+            worker.terminate()
 
 
 def main(argv: list[str] | None = None) -> None:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
-    for noisy in ("httpx", "httpcore"):   # registram a URL inteira de cada requisição
-        logging.getLogger(noisy).setLevel(logging.WARNING)
+    from .logsafe import install
+    install()   # tira chaves/tokens/senhas de qualquer linha de log (e silencia httpx/httpcore)
     ap = argparse.ArgumentParser(prog="cortes")
     ap.add_argument("--actor", default="cli")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -367,6 +466,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--evidence-file", default="", help="arquivo da evidência (o hash SHA-256 é guardado)")
     p.add_argument("--media-origin", default=""); p.add_argument("--content-id-allowlisted", action="store_true")
     p.add_argument("--people-consent", action="store_true"); p.add_argument("--valid-until", default="")
+    p.add_argument("--allow-external-ai", action="store_true",
+                   help="a transcrição pode ir para IA externa gratuita (sem isso, só modelos locais)")
     p.add_argument("--notes", default="")
 
     p = sub.add_parser("license-revoke"); p.set_defaults(f=cmd_license_revoke)
@@ -410,8 +511,19 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--status", default=""); p.add_argument("--limit", type=int, default=30)
     p = sub.add_parser("worker"); p.set_defaults(f=cmd_worker)
     p.add_argument("--caps", default=""); p.add_argument("--kinds", default="")
+    p.add_argument("--drain", action="store_true", help="processa o que está vencido e sai (para o Agendador)")
+    p.add_argument("--max-jobs", type=int, default=50)
     p = sub.add_parser("panel", help="painel web local (padrão 127.0.0.1:8765; não publica nada)")
     p.set_defaults(f=cmd_panel); p.add_argument("--host", default="127.0.0.1"); p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--no-worker", action="store_true", help="não iniciar o worker junto com o painel")
+    p.add_argument("--allowed-host", default="", help="nomes/IPs pelos quais o painel será acessado na rede "
+                                                      "privada (separados por vírgula), ex.: 192.168.0.10,pc.tailnet")
+    p = sub.add_parser("user-add", help="cria usuário do painel (senha pedida sem eco)"); p.set_defaults(f=cmd_user_add)
+    p.add_argument("username"); p.add_argument("--role", default="admin", choices=["admin", "reviewer", "viewer"])
+    p = sub.add_parser("cleanup", help="limpeza de temporários e renders rejeitados (simulação sem --apply)")
+    p.set_defaults(f=cmd_cleanup); p.add_argument("--apply", action="store_true")
+    p = sub.add_parser("schedule-plan", help="simula o agendamento: tarefas/dia, cota estimada, concorrência")
+    p.set_defaults(f=cmd_schedule_plan); p.add_argument("--interval-min", type=int, default=15)
 
     a = ap.parse_args(argv)
     a.f(a)

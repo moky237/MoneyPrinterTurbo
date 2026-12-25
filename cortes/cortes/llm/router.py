@@ -24,8 +24,15 @@ from .providers import UNKNOWN_PRICE, make_provider
 # de 20 requisições/dia POR MODELO. gemini-3.5-flash fica FORA das cadeias porque é o modelo dos roteiros da produção.
 # No nível gratuito o Google pode usar o conteúdo para melhorar produtos: não enviar material licenciado de parceiro
 # por esta chave (usar chave paga/própria: CORTES_GEMINI_API_KEY).
-DEFAULT_MAIN = "gemini:gemini-3.8-flash,gemini:gemini-3.6-flash,gemini:gemini-3.7-flash,gemini:gemini-3.5-flash-lite"
-DEFAULT_JUDGE = "gemini:gemini-3.1-flash-lite,gemini:gemini-2.5-flash-lite,gemini:gemini-3.6-flash"  # outro modelo
+DEFAULT_MAIN = ("gemini:gemini-3.8-flash,gemini:gemini-3.6-flash,gemini:gemini-3.7-flash,gemini:gemini-3.5-flash-lite,"
+                "cloudflare:@cf/qwen/qwen3-30b-a3b-fp8,openrouter:google/gemma-4-31b-it:free,llamacpp:local")
+def blocked_models() -> set[str]:
+    """gemini-3.5-flash é o modelo de roteiros da PRODUÇÃO (outro projeto, mesma conta): nunca usar aqui."""
+    return {x.strip() for x in os.environ.get("CORTES_LLM_BLOCKED", "gemini-3.5-flash").split(",") if x.strip()}
+
+
+DEFAULT_JUDGE = ("groq:openai/gpt-oss-120b,gemini:gemini-3.1-flash-lite,gemini:gemini-2.5-flash-lite,"
+                 "gemini:gemini-3.6-flash,cloudflare:@cf/qwen/qwen3-30b-a3b-fp8,llamacpp:local")  # outro modelo
 
 
 class BudgetExceeded(RuntimeError):
@@ -64,9 +71,23 @@ class LLMRouter:
     def providers(self, role: str) -> list:
         if role not in self.roles:
             spec = os.environ.get(f"CORTES_LLM_{role.upper()}", DEFAULT_MAIN if role == "main" else DEFAULT_JUDGE)
-            self.roles[role] = [make_provider(x.strip()) for x in spec.split(",") if x.strip()]
+            built = []
+            for x in [x.strip() for x in spec.split(",") if x.strip()]:
+                if x.partition(":")[2] in blocked_models():
+                    continue   # modelo da produção (ou outro bloqueado): nunca usar, mesmo se configurado
+                p = make_provider(x)
+                if p is not None:   # sem chave: fica fora da cadeia (sem erro)
+                    built.append(p)
+            self.roles[role] = built
         r = self.roles[role]
-        return r if isinstance(r, list) else [r]
+        r = r if isinstance(r, list) else [r]
+        if getattr(self, "local_only", False):
+            # licença não permite mandar a transcrição para IA externa: só modelos que rodam nesta máquina
+            r = [p for p in r if getattr(p, "local", False)]
+            if not r:
+                raise LLMError("a licença desta mídia não permite IA externa e não há modelo local configurado "
+                               "(CORTES_LLM_* com llamacpp:/ollama:)", retryable=False)
+        return r
 
     def provider(self, role: str):
         """Provedor preferido do papel (o que respondeu por último, se houve troca para reserva)."""
@@ -104,8 +125,25 @@ class LLMRouter:
                            ok=resp is not None and not err, error=err[:2000], response=body))
             ls.commit()
 
+    def _provider_limits(self, prov, req: LLMRequest) -> None:
+        """Teto diário LOCAL por provedor (abaixo do publicado) e tamanho máximo do prompt. Estourar = pular para o
+        próximo da cadeia, sem chamar a API."""
+        max_in = getattr(prov, "max_in", 0)
+        est = (len(req.system) + len(req.prompt)) // 3   # pt-BR: ~3 caracteres por token (conservador)
+        if max_in and est > max_in:
+            raise LLMError(f"{prov.name}: prompt de ~{est} tokens acima do limite de {max_in}", status=413)
+        cap = getattr(prov, "day_cap", 0)
+        if cap:
+            since = utcnow() - timedelta(hours=24)
+            n = self.s.scalar(select(func.count(LLMCall.id)).where(
+                LLMCall.provider == prov.name, LLMCall.created_at >= since)) or 0
+            if n >= cap:
+                raise LLMError(f"{prov.name}: teto local de {cap} chamadas/24 h atingido", status=429,
+                               quota_scope="day")
+
     def _call(self, prov, req: LLMRequest, h: str) -> LLMResponse:
         last: Exception | None = None
+        self._provider_limits(prov, req)
         for attempt in range(self.retries + 1):
             self._check_budget()
             try:
@@ -145,8 +183,8 @@ class LLMRouter:
                 return resp
             except LLMError as e:
                 last_err = e
-                # 404 = modelo indisponível para esta conta: também pula para o próximo da cadeia
-                if (not e.retryable and e.status != 404) or i == len(provs) - 1:
+                # 404 = modelo indisponível; 413 = prompt grande demais p/ esse provedor; 429 de cota: próximo
+                if (not e.retryable and e.status not in (404, 413, 429)) or i == len(provs) - 1:
                     raise
         raise last_err  # type: ignore[misc]
 

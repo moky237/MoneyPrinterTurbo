@@ -163,6 +163,19 @@ def run_profile(s: Session, yt, profile: DiscoveryProfile, now: datetime | None 
                                        region=profile.region, language=profile.language):
                 found.setdefault(it["video_id"], (it, "search"))
             st["searches"] += 1
+        # 1b) assuntos em alta do indicador EXTERNO como palavra de busca (o YouTube ordena; nada é misturado).
+        # Liga por perfil: state["external_searches"] = N (padrão 0). Gasta do mesmo balde de busca.
+        n_ext = int(state.get("external_searches", 0) or 0)
+        if n_ext > 0:
+            from . import external
+            done = set(state.get("external_done", [])[-50:])
+            for term in [t for t in external.search_terms(s, n_ext * 2, now) if t not in done][:n_ext]:
+                for it in yt.search_videos(term, now - timedelta(hours=profile.search_window_h),
+                                           region=profile.region, language=profile.language):
+                    found.setdefault(it["video_id"], (it, "external"))
+                done.add(term)
+                st["external_searches"] = st.get("external_searches", 0) + 1
+            state["external_done"] = list(done)[-50:]
         # 2) chart mostPopular por categoria (sinal auxiliar)
         for cat in profile.trending_categories or []:
             for it in yt.most_popular(profile.region, str(cat)):

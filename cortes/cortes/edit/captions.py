@@ -38,6 +38,57 @@ class CaptionStyle:
     extra: dict = field(default_factory=dict)
 
 
+    box: bool = False               # caixa atrás da página (BorderStyle 3), para fundos claros/movimentados
+
+
+# Estilos prontos (escolha por canal em channel.settings["caption"]["preset"] ou por corte em clip.edits["style"]).
+PRESETS: dict[str, dict] = {
+    "destaque-amarelo": {"label": "Destaque amarelo (padrão)"},
+    "verde-forte": {"label": "Verde forte", "highlight": "&H0047FF3A", "size": 88},
+    "branco-limpo": {"label": "Branco limpo, frase maior", "highlight": "&H00FFFFFF", "pop": 100, "max_words": 4,
+                     "max_chars": 28, "size": 70, "uppercase": False, "outline_w": 5.0},
+    "caixa-preta": {"label": "Caixa preta (fundo claro)", "box": True, "primary": "&H00FFFFFF",
+                    "highlight": "&H0000E8FF", "outline": "&H00000000", "outline_w": 14.0, "shadow": 0.0,
+                    "size": 74},
+    "rosa-pop": {"label": "Rosa pop", "highlight": "&H00B469FF", "pop": 118},
+}
+EDITABLE = {"size", "y", "max_words", "max_chars", "uppercase", "pop", "highlight", "primary"}
+
+
+def style_for(channel_settings: dict | None, clip_edits: dict | None = None) -> tuple[CaptionStyle, str]:
+    """Estilo efetivo: preset do corte > preset do canal > padrão; ajustes finos do canal por cima."""
+    cap = dict((channel_settings or {}).get("caption") or {})
+    name = (clip_edits or {}).get("style") or cap.get("preset") or "destaque-amarelo"
+    if name not in PRESETS:
+        name = "destaque-amarelo"
+    vals = {k: v for k, v in PRESETS[name].items() if k != "label"}
+    vals.update({k: v for k, v in cap.items() if k in EDITABLE})
+    st = CaptionStyle(**vals)
+    st.y = max(SAFE["top"] + 200, min(st.y, H - SAFE["bottom"] - 100))  # nunca fora da área segura
+    st.max_words = max(1, min(int(st.max_words), 6))
+    return st, name
+
+
+def apply_fixes(words: list[dict], fixes: list[dict] | None, tol: float = 0.25) -> tuple[list[dict], int]:
+    """Correções manuais de legenda. Cada correção aponta a palavra pelo TEMPO NA FONTE e pelo texto original, então
+    continua valendo se as bordas do corte mudarem. "to" vazio tira a palavra da legenda (o áudio não muda)."""
+    from ..trends.signals import normalize
+    if not fixes:
+        return words, 0
+    out, used = [], 0
+    for w in words:
+        fx = next((f for f in fixes if abs(float(f.get("s", -99)) - w["s"]) <= tol
+                   and normalize(str(f.get("from", ""))) == normalize(w["w"])), None)
+        if fx is None:
+            out.append(w)
+            continue
+        used += 1
+        to = str(fx.get("to", "")).strip()[:40]
+        if to:
+            out.append({**w, "w": to})
+    return out, used
+
+
 def _ts(t: float) -> str:
     t = max(0.0, t)
     h, rem = divmod(t, 3600)
@@ -102,7 +153,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Cap,{st.font},{st.size},{st.primary},{st.highlight},{st.outline},&H80000000,0,0,0,0,100,100,0,0,1,{st.outline_w},{st.shadow},5,{SAFE['left']},{SAFE['right']},0,1
+Style: Cap,{st.font},{st.size},{st.primary},{st.highlight},{st.outline},{"&H60000000" if st.box else "&H80000000"},0,0,0,0,100,100,0,0,{3 if st.box else 1},{st.outline_w},{st.shadow},5,{SAFE['left']},{SAFE['right']},0,1
 Style: Hook,{st.hook_font},{st.hook_size},&H00101010,&H00101010,&H00FFFFFF,&H00FFFFFF,0,0,0,0,100,100,0,0,3,14,0,8,{SAFE['left'] + 20},{SAFE['right'] - 40},0,1
 Style: Credit,Montserrat Bold,{st.credit_size},&H40FFFFFF,&H40FFFFFF,&H90000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,8,{SAFE['left']},{SAFE['right']},0,1
 

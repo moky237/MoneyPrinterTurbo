@@ -187,3 +187,72 @@ todo vídeo brasileiro (padrão do canal), vlog brasileiro declarado "ja", víde
 oportunidade). Fora do idioma: sem medições e sem perfil de canal (economia de cota), reversível por `discover
 lang` se o perfil mudar. Vídeo já licenciado/baixado nunca muda de status por idioma.
 **Regra do projeto, não exigência oficial.** Título e tags continuam sendo dados não confiáveis (só contados).
+
+## ADR-021 — Radar sem a emenda: contas simples liberadas + indicador próprio com fontes externas (2026-12-25)
+**Contexto:** a pesquisa R6 (texto oficial) mostrou que o bloqueio do ADR-011 era mais amplo que o necessário. O guia
+oficial aceita "simple mathematical calculations (addition, subtraction, averages, multiplication, division)" só com
+dados do YouTube, e lista como aceitáveis "Top viewed videos/channels sorted by views…" e "Graphs visualizing raw
+metrics, e.g: increase in views". Continua proibido sem a emenda: nota/score, ranking de canais por médias/razões,
+inferir assunto/categoria dos títulos, e misturar dado do YouTube com outra fonte. Desde 2026-06-01 existe a emenda
+"Additional policies for derived metrics and data storage" (Developer Policies III.L), pedida no formulário de
+auditoria (Seção 5, caso "Analytics & Reporting"); libera métricas derivadas rotuladas e guarda de estatísticas por
+até 36 meses. Prazo, custo e chance de aprovação: NÃO CONFIRMADOS.
+**Decisão:** (1) com a trava desligada o radar ordena por média de views/hora, views/hora no último intervalo, views
+ganhas, views, comentários ou data (rotulado; 30 dias). (2) Indicador PRÓPRIO de assuntos/personalidades com fontes
+fora do YouTube (Google Trends "Trending Now" RSS BR, top de podcasts da Apple BR, Wikimedia Pageviews — esta exige
+contato no User-Agent, `CORTES_HTTP_CONTACT`), com nota e histórico (120 dias), em seção separada e com o aviso
+"não é do YouTube"; nunca entra na mesma conta que dados da API. (3) Os termos em alta podem virar PALAVRA DE BUSCA
+no YouTube (`state.external_searches` do perfil): quem ordena é o YouTube. (4) Continuam atrás da emenda: Trend Score,
+comparação com o histórico do canal, assuntos dos títulos, promoção automática, "canal pequeno viralizando", nota de
+parceiro. **Exigência oficial** (com fonte em R6) — exceto a escolha de fontes externas, que é do projeto.
+Não usamos: extração de páginas do YouTube (III.E.6), Google News RSS (robots.txt), pytrends, Spotify, Reddit, TikTok
+Research (só acadêmico no Brasil).
+
+## ADR-022 — Painel com login, papéis e CSRF por sessão (2026-12-25)
+**Contexto:** o painel passou a operar tudo (licenças, mídia, render, publicação). Sem autenticação, qualquer
+processo/usuário com acesso à porta operaria o sistema.
+**Decisão:** usuário/senha (PBKDF2-SHA256, 390 mil iterações), sessão em cookie HttpOnly + SameSite=Strict (12 h),
+banco guarda só o SHA-256 do token; toda escrita exige `X-CSRF-Token` da sessão além do Content-Type JSON e da Origin;
+papéis admin (licenças, canais, usuários, publicação, disco, descoberta) / reviewer (editar, renderizar, aprovar) /
+viewer. Primeiro administrador só pelo loopback; recuperação por `cli user-add`. 5 falhas por usuário/IP bloqueiam 5
+min. O autor da auditoria é o usuário da sessão (o campo "actor" do corpo deixa de valer). `CORTES_PANEL_AUTH=0` só no
+loopback. **Regra do projeto.**
+
+## ADR-023 — Publicação: filas por rede, simulada por padrão, três chaves para ligar (2026-12-25)
+**Contexto:** PUB-01..04 pedidos, com publicação real desligada até autorização do usuário.
+**Decisão:** `Publication` por (corte, canal, rede), única. Uma tarefa `publish.platform` por rede (rede travada não
+segura as outras), só enfileirada quando há envio vencido. Trava de direitos na criação E imediatamente antes do envio;
+corte precisa estar aprovado e sem edição posterior ao render. Limites: por canal/rede/dia, intervalo mínimo
+(`CORTES_PUB_MIN_GAP_MIN`, 90), cota mensal configurável do Upload-Post (`CORTES_UPLOADPOST_MONTHLY_CAP`, 10 — valor do
+plano NÃO CONFIRMADO). Padrões copiados (não importados) de `app/services/upload_post.py` e `auto/postagem.py`:
+request_id gerado antes, estado "sending" gravado antes do POST, resposta perdida = "uncertain" que só volta a ser
+enviada depois de 6 h sem sinal no status/histórico. Erro com cara de reivindicação/strike pausa o canal inteiro e
+abre alerta crítico; despausar exige motivo. Revogar licença cancela a fila e lista o que já saiu (remoção manual).
+Real só com `CORTES_PUBLISH_ENABLED=1` + canal com `publish_enabled` + `CORTES_UPLOADPOST_API_KEY`; sem isso o estado é
+"simulated" e nada sai. **Regra do projeto.**
+
+## ADR-024 — Alembic com baseline explícito; banco antigo recebe stamp (2026-12-25)
+**Decisão:** `migrations/versions/0001` gerado por autogenerate contra banco vazio (operações explícitas, não
+`create_all`). `init_db`: banco novo → `upgrade head`; banco de antes do Alembic → migração aditiva antiga + `stamp head`
+(cópia de segurança antes: `cortes.antes-alembic.db`). Teste garante que migrações == modelos (`compare_metadata`).
+Toda mudança de esquema daqui em diante precisa de revisão nova.
+
+## ADR-025 — IA sem chave paga: cadeia gratuita, teto local por provedor, licença decide se sai da máquina (2026-12-25)
+**Contexto (R7):** a cota gratuita do Gemini é por PROJETO ("Rate limits are applied per project, not per API key"):
+a chave do cortes divide a cota com a produção enquanto estiver no mesmo projeto. Nível gratuito do Gemini usa os
+dados para melhorar produtos. Groq gratuito: 8 mil tokens/min (não cabe a seleção). Cloudflare Workers AI: 10 mil
+"neurons"/dia, sem treino. OpenRouter :free: 50/dia. Local: GTX 1050 Ti só via Vulkan (CUDA do Ollama pede driver 570+).
+**Decisão:** cadeias padrão — seleção: Gemini (3.8/3.6/3.7 Flash, 3.5 Flash-Lite) → Cloudflare → OpenRouter → llama.cpp
+local; avaliador: Groq gpt-oss-120b → Gemini Flash-Lite → Cloudflare → local. Provedor sem chave fica fora da cadeia
+sem erro; servidor local só entra com `CORTES_LLAMACPP_URL`. Teto LOCAL abaixo do publicado (Groq 90, OpenRouter 45,
+Cloudflare 40 por 24 h) e limite de tamanho por provedor (pula sem chamar). `gemini-3.5-flash` bloqueado no código
+(`CORTES_LLM_BLOCKED`), mesmo se configurado. Licença com `allow_external_ai=false` → só modelo local. Nunca rodízio
+de chaves nem várias contas. Recomendação ao usuário: projeto Google separado para o cortes.
+
+## ADR-026 — Possíveis parceiros: fatos e critérios, sem nota (2026-12-25)
+**Decisão:** sem a emenda, nenhum ranking/nota de canal (guia oficial). O módulo junta fatos brutos (inscritos,
+uploads e vídeos longos em 30 dias, duração mediana, somas de views/comentários dos recentes) e marca critérios
+(longos frequentes, podcast, porte 5 mil–500 mil, ativo, sem canal de cortes no radar, no top de podcasts da Apple).
+A ordenação é por um fato escolhido. Canais de cortes e canais fora do idioma do radar ficam fora. A frequência real
+vem da lista de uploads do canal (`partners.enrich`, ~2 unidades por canal, sob demanda). Fatos da API expiram em 30
+dias; status/notas são nossos. Nenhum contato automático: "contatado" é marcado à mão.

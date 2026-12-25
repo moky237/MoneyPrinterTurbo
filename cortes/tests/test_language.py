@@ -153,7 +153,8 @@ def test_radar_api_hides_other_languages(tmp_path, monkeypatch):
                       published_at=now - timedelta(hours=3))
             s.add(v); s.flush()
             s.add(VideoSnapshot(video_id=v.id, taken_at=now, views=1000))
-    c = TestClient(create_app())
+    from tests.test_api import login_client
+    c = login_client(create_app())
     d = c.get("/api/radar").json()
     assert [v["external_id"] for v in d["videos"]] == ["p"] and d["hidden_off_language"] == 1
     assert d["languages"] == ["pt"] and d["videos"][0]["language"] == "pt-BR"

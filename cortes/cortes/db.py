@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Iterator
 
 from sqlalchemy import create_engine, event
@@ -34,10 +35,46 @@ def get_engine(url: str | None = None) -> Engine:
     return _engines[url]
 
 
+ALEMBIC_INI = Path(__file__).resolve().parent.parent / "alembic.ini"
+
+
+def _alembic_cfg(url: str):
+    from alembic.config import Config
+    cfg = Config(str(ALEMBIC_INI))
+    cfg.set_main_option("script_location", str(ALEMBIC_INI.parent / "migrations"))
+    cfg.attributes["url"] = url
+    return cfg
+
+
 def init_db(url: str | None = None) -> Engine:
+    """Esquema pelas migrações do Alembic (FND-08).
+
+    - banco novo: `upgrade head`;
+    - banco de antes do Alembic (tem tabelas, não tem alembic_version): migração aditiva antiga + `stamp head`
+      (o esquema dele já é igual ao baseline; ver docs/16 ADR-024);
+    - sem Alembic instalado: cai para create_all + colunas aditivas (modo antigo).
+    """
+    from sqlalchemy import inspect
+    url = url or get_settings().db_url
     eng = get_engine(url)
-    Base.metadata.create_all(eng)
-    add_missing_columns(eng)
+    try:
+        from alembic import command
+    except ImportError:
+        Base.metadata.create_all(eng)
+        add_missing_columns(eng)
+        return eng
+    insp = inspect(eng)
+    cfg = _alembic_cfg(url)
+    if insp.has_table("jobs") and not insp.has_table("alembic_version"):
+        Base.metadata.create_all(eng)
+        add_missing_columns(eng)
+        with eng.begin() as conn:
+            cfg.attributes["connection"] = conn
+            command.stamp(cfg, "head")
+        return eng
+    with eng.begin() as conn:
+        cfg.attributes["connection"] = conn
+        command.upgrade(cfg, "head")
     return eng
 
 

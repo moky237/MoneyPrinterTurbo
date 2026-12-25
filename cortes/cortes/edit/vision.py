@@ -397,21 +397,32 @@ def scene_similarity(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return np.sqrt(np.clip(a, 0, None)) @ np.sqrt(np.clip(b, 0, None)).T
 
 
+def load_cached_scan(path: str, duration: float, cache_dir: Path | None, cache_key: str | None,
+                     fps: float = SCAN_FPS) -> Scan | None:
+    """Só o cache da varredura (sem decodificar o vídeo); None se não houver."""
+    import json
+    base = (cache_dir / f"{cache_key}.{SCAN_VERSION}.{fps:g}fps") if cache_dir and cache_key else None
+    if base and base.with_name(base.name + ".json").is_file() and base.with_name(base.name + ".npz").is_file():
+        try:
+            d = json.loads(base.with_name(base.name + ".json").read_text(encoding="utf-8"))
+            with np.load(base.with_name(base.name + ".npz")) as z:
+                return Scan([(float(t), int(n), int(bx)) for t, n, bx in d["samples"]],
+                            [tuple(f) for f in d["faces"]], z["emb"].astype(np.float32),
+                            z["scene"].astype(np.float32), bool(d["identity"]))
+        except (ValueError, KeyError, TypeError, OSError):
+            return None  # cache corrompido: quem chamou refaz
+    return None
+
+
 def scan_video(path: str, duration: float, cache_dir: Path | None = None, cache_key: str | None = None,
                fps: float = SCAN_FPS) -> Scan:
     """Amostra o vídeo inteiro (fps baixo) numa passada só: presença de gente, barras pretas, identidade dos rostos
     e assinatura do cenário. Tempos em segundos ABSOLUTOS. Resultado em cache (JSON + NPZ)."""
     import json
     base = (cache_dir / f"{cache_key}.{SCAN_VERSION}.{fps:g}fps") if cache_dir and cache_key else None
-    if base and base.with_name(base.name + ".json").is_file() and base.with_name(base.name + ".npz").is_file():
-        try:
-            d = json.loads(base.with_name(base.name + ".json").read_text(encoding="utf-8"))
-            z = np.load(base.with_name(base.name + ".npz"))
-            return Scan([(float(t), int(n), int(bx)) for t, n, bx in d["samples"]],
-                        [tuple(f) for f in d["faces"]], z["emb"].astype(np.float32),
-                        z["scene"].astype(np.float32), bool(d["identity"]))
-        except (ValueError, KeyError, TypeError, OSError):
-            pass  # cache corrompido: refaz
+    cached = load_cached_scan(path, duration, cache_dir, cache_key, fps)
+    if cached is not None:
+        return cached
     det = FaceDetector()
     try:
         emb_model = FaceEmbedder()

@@ -13,6 +13,67 @@ Dependências fixadas em `requirements.txt` (atenção: `imageio-ffmpeg==0.6.0`,
 `cortes/.env` (fora do git): `CORTES_YOUTUBE_API_KEY`, `CORTES_GEMINI_API_KEY`, `CORTES_DATA_DIR=E:/cortes-data`.
 Painel: `.venv/Scripts/python.exe -m cortes.cli panel` → http://127.0.0.1:8765 (só local).
 Demo: `ingest` → `transcribe` → `analyze` → `render` (ver "Demo ponta a ponta" abaixo).
+Desde a sessão 4: o painel pede login (o 1º administrador é criado na própria tela, só a partir do 127.0.0.1, ou
+`cli user-add`); o painel já sobe o worker junto (`panel --no-worker` para não subir); esquema do banco por Alembic
+(`init-db` faz upgrade/stamp sozinho; mudou modelo → `alembic revision --autogenerate` + o teste de paridade acusa).
+
+## 2026-12-25 — Sessão 4 (operação pelo painel, publicação simulada, radar externo, parceiros, IA gratuita)
+
+### Feito (tudo com teste; suíte: 183 passed)
+- **Radar sem emenda (DISC-13/16, ADR-021, R6).** Pesquisa na política oficial: sem a emenda de métricas derivadas
+  é permitido ordenar/mostrar contas simples só com dados do YouTube (views, views ganhas, média por hora); proibido
+  nota/ranking próprio, inferir assunto e misturar com outras fontes. O radar ganhou ordenação por essas contas e uma
+  seção separada com **indicador próprio de fontes externas** (Google Trends RSS BR, top podcasts Apple BR; Wikimedia
+  precisa de contato no User-Agent). A emenda tem caminho formal (formulário de auditoria, seção 5) — pendente do
+  usuário (política de privacidade, página, screencast).
+- **Painel completo (UI-02).** Login com papéis (admin/revisor/leitura), CSRF por sessão, bloqueio após 5 falhas,
+  auditoria com o usuário real. Abas novas: Mídia, Publicações, Parceiros, Canais/admin. Editor de corte: prévia,
+  bordas por palavra, transcrição clicável, títulos/descrição/hashtags, correção de legenda palavra por palavra,
+  5 estilos (por canal ou por corte), renderizar de novo (versão nova do arquivo), aprovar só depois de renderizar
+  o que foi editado, checklist de referência por corte. Licenças com arquivo de evidência e revogação pelo painel.
+- **Publicação (PUB-01..04, CPY-04, ADR-023)** em modo SIMULADO: fila por rede, agenda, limites, retentativa,
+  idempotência, "incerto" nunca reenviado sem conferir, pausa automática e alerta crítico em reivindicação,
+  revogação cancela a fila. Cliente Upload-Post próprio (padrões copiados de `app/` e `auto/`, sem tocar neles),
+  testado só com dublê HTTP. Envio real exige `CORTES_PUBLISH_ENABLED=1` + `CORTES_UPLOADPOST_API_KEY` + canal habilitado — nada disso feito.
+- **Parceiros (PART-01, ADR-026):** fatos + critérios (frequência, engajamento, crescimento, sem canal de cortes,
+  duração, idioma), sem nota; nenhum contato automático.
+- **IA gratuita (LLM-02, ADR-025, R7):** cadeia com Groq/OpenRouter/Cloudflare/llama.cpp/Ollama (ficam fora sem
+  chave), teto diário e limite de tamanho por provedor, `gemini-3.5-flash` bloqueado no código, licença decide se a
+  transcrição pode ir para IA externa (`allow_external_ai`).
+- **Infra (DISC-08, FND-08, FND-10):** Alembic; agendador do Windows preparado e simulado (não registrado);
+  `schedule-plan` com cota real; limpeza/retenção/limite de disco; worker com trava de instância única.
+- **Segurança:** filtro que remove chaves/tokens/senhas de qualquer log (o log do httpx tinha exposto a chave do
+  YouTube — trocar a chave é pendência do usuário); revisão independente (ver abaixo).
+- **QA com checklist do mercado (R8):** cada render ganha 12 critérios mensuráveis (1ª palavra, frase inteira,
+  duração, palavras por página, tamanho da letra, pausas, loudness, área segura, título/crédito, gancho) com origem
+  [OBS]/[DOC]/[NOSSO]. Legenda padrão passou para 4 palavras por página (era 5).
+
+### Revisão independente de segurança (subagente, sem acesso ao meu raciocínio) — 13 achados, todos corrigidos
+Cada um com teste de regressão em `tests/test_ops.py` (seção "revisão de segurança").
+1. **Alto (reproduzido):** cancelar/pausar durante um lote de envio não parava o item seguinte (sessão com estado
+   velho). → reivindicação atômica `UPDATE ... WHERE status=anterior`, sessão nova por publicação, canal relido antes
+   do POST, cancelamento atômico.
+2. **Alto:** dois workers (o do painel e o do agendador) podiam enviar a mesma linha. → reivindicação atômica +
+   trava de processo "publisher" + não enfileira lote novo da rede com um aberto.
+3. **Médio-alto:** envio incerto podia ser reenviado (erro 5xx na consulta virava "não saiu"; após 6 h reenviava).
+   → 401/429/5xx = sem sinal; nada reenvia sozinho: alerta e botão "Saiu / Não saiu" no painel; coluna
+   `maybe_live` impede reagendar sem conferência (migração 0002).
+4. Revisor podia repetir/cancelar tarefas e disparar análise por IA. → só administrador.
+5. Licença criada pelo painel liberava IA externa sem perguntar. → padrão NÃO (pelo painel e `--allow-external-ai`
+   na CLI); vale a licença ativa mais restritiva.
+6. Tempo de login revelava se o usuário existe. → hash fictício com as mesmas iterações.
+7. Bloqueio de login burlável (pedidos paralelos, troca de IP, X-Forwarded-For do uvicorn) e primeiro acesso por
+   proxy local. → login serializado, bloqueio por usuário em qualquer IP, `proxy_headers=False`, primeiro acesso
+   exige o código de uso único de `E:/cortes-data/setup-token.txt` (também impresso no terminal do painel).
+8. Sem como desativar usuário/derrubar sessão. → `PATCH /api/users/{id}` + botões (desativar, nova senha).
+9. Editar o texto depois de aprovar não pedia nova aprovação. → tira a aprovação; texto montado na hora do envio.
+10. Limites contavam `updated_at` e dia UTC. → `sent_at` e dia/mês no fuso de São Paulo (`CORTES_TZ`).
+11. `--host 0.0.0.0` quebrava o filtro de Host. → `--allowed-host`.
+12. Caminho UNC na entrada de mídia faria o Windows contatar outro servidor. → recusado antes de resolver.
+13. Erros de tarefa/publicação sem filtro de segredos na API; link do Trends sem codificação. → corrigidos.
+
+### Rodada de qualidade com material autorizado
+(preenchido ao fim da rodada — ver abaixo)
 
 ## 2026-12-24 — Sessão 3 (seleção evita inserções de terceiros; bordas; plano aberto)
 
