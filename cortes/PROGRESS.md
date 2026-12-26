@@ -73,7 +73,25 @@ Cada um com teste de regressão em `tests/test_ops.py` (seção "revisão de seg
 13. Erros de tarefa/publicação sem filtro de segredos na API; link do Trends sem codificação. → corrigidos.
 
 ### Rodada de qualidade com material autorizado
-(preenchido ao fim da rodada — ver abaixo)
+- 4 entrevistas CC BY 3.0 da TV Brasil/EBC via Wikimedia Commons (licenças #2–#5, evidência em
+  `E:/cortes-data/evidence/commons/`): Verissimo, café x morfina, Matheus Leitão, Kasuo Okubo.
+- Tempos reais: transcrição CPU small 761–2243 s por vídeo de 25–29 min; análise 621–840 s; render 1558–2143 s
+  (11–12 cortes, NVENC, ~1,5–2 min por corte). 63 cortes renderizados; QA técnico 92–100.
+- **Publicação REAL autorizada pelo usuário no chat (2026-12-25)**: canal `conta3` = YouTube "pirok moky"
+  (perfil Conta3 do Upload-Post), público, sem monetização, regra de consentimento (NOSSO) desligada nesse canal
+  por decisão dele, aprovação em lote por ele. 10 no ar (links em Publicações). 17 barrados: 9 pela cota diária do
+  projeto Google do Upload-Post (status "retryable": a doc não diz se ele reenvia sozinho) e 8 pelo limite do canal
+  novo. O usuário vai postar à mão: lista em `E:/cortes-data/ops/postagem-manual.md` (ordem alternada, 6 cortes
+  marcados para NÃO postar). Script de levas: `E:/cortes-data/ops/pub_batch.py` (sem agendamento ativo).
+- **Retorno do usuário**: "os vídeos ficaram muito repetidos, alguns não deram pra entender, só entendi por ter
+  lido o contexto". Causa: deduplicação só por sobreposição/texto; juiz deixava passar "faz sentido sozinho" 3;
+  8 dos 10 publicados eram da mesma entrevista. Correções (viral-v2): agrupamento de assunto repetido (IA + regra)
+  com o melhor de cada assunto; `max_clips`=6 por vídeo; juiz vê o gancho da tela, rubrica explícita de contexto,
+  `missing_context`, corte só com nota ≥ 4; gancho deve situar quem fala; fila com no máximo 2 cortes do mesmo vídeo
+  de origem por dia (`CORTES_PUB_MAX_PER_VIDEO_DAY`/`max_per_source_video_per_day`). 201+ testes passando.
+- Limite conhecido: o juiz atual (gemini-3.1-flash-lite) ainda dá 5 a quase tudo; na reavaliação dos 17 pendentes
+  só pegou 2 sem contexto. Juiz mais forte depende da chave Groq (gpt-oss-120b) ou de modelo maior. Falta comparar
+  com OpusClip/Captions/Submagic e cobrir os 5 tipos pedidos com avaliação humana.
 
 ## 2026-12-24 — Sessão 3 (seleção evita inserções de terceiros; bordas; plano aberto)
 

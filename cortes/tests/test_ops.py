@@ -535,6 +535,24 @@ def test_claim_never_reached_post_returns_to_queue(env, admin, monkeypatch):  # 
         assert out["retry"] == 1 and s.get(Publication, p1).status == "failed"
 
 
+def test_limit_per_source_video_per_day(env, monkeypatch):  # noqa: F811
+    """2026-12-25: 8 cortes seguidos da mesma entrevista no canal ficaram repetitivos."""
+    from cortes.publishing.queue import _limits_problem
+    monkeypatch.setenv("CORTES_PUB_MAX_PER_VIDEO_DAY", "1")
+    w = _world(env)
+    with session_scope(env["url"]) as s:
+        ch = s.get(Channel, w["channel"]); ch.max_publications_per_day = 30
+        c1 = s.get(Clip, w["clip"])
+        c2 = Clip(media_id=c1.media_id, start_s=100, end_s=130, title="outro corte do mesmo vídeo")
+        s.add(c2); s.flush()
+        s.add(Publication(clip_id=c1.id, channel_id=ch.id, platform="youtube", status="done", sent_at=utcnow()))
+        s.flush()
+        p2 = Publication(clip_id=c2.id, channel_id=ch.id, platform="youtube", status="scheduled")
+        assert "mesmo vídeo de origem" in _limits_problem(s, p2, ch, utcnow(), real=False)
+        p3 = Publication(clip_id=c2.id, channel_id=ch.id, platform="tiktok", status="scheduled")
+        assert _limits_problem(s, p3, ch, utcnow(), real=False) is None     # outra rede não conta
+
+
 def test_limits_count_sent_at_not_updated_at(env, monkeypatch):  # noqa: F811
     """Achado 10: mexer numa publicação antiga (conferência, histórico) não a conta como envio de hoje."""
     from cortes.publishing.queue import _limits_problem

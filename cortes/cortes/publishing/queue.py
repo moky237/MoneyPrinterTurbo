@@ -167,6 +167,17 @@ def _limits_problem(s: Session, p: Publication, channel: Channel, now: datetime,
         Publication.status.in_(COUNTS_AS_SENT), Publication.sent_at >= day0, Publication.id != p.id)) or 0
     if sent_today >= max(1, channel.max_publications_per_day):
         return f"limite diário do canal nesta rede ({channel.max_publications_per_day})"
+    # variedade (2026-12-25: 8 cortes seguidos da mesma entrevista ficaram repetitivos): poucos por vídeo de origem/dia
+    per_src = int((channel.settings or {}).get("max_per_source_video_per_day")
+                  or os.environ.get("CORTES_PUB_MAX_PER_VIDEO_DAY", "2"))
+    clip = s.get(Clip, p.clip_id)
+    if per_src > 0 and clip is not None and clip.media_id is not None:
+        same = s.scalar(select(func.count(Publication.id)).join(Clip, Clip.id == Publication.clip_id).where(
+            Publication.channel_id == channel.id, Publication.platform == p.platform,
+            Publication.status.in_(COUNTS_AS_SENT), Publication.sent_at >= day0, Publication.id != p.id,
+            Clip.media_id == clip.media_id)) or 0
+        if same >= per_src:
+            return f"no máximo {per_src} corte(s) do mesmo vídeo de origem por dia nesta rede (variedade)"
     gap = timedelta(minutes=int(os.environ.get("CORTES_PUB_MIN_GAP_MIN", "90")))
     last = s.scalar(select(func.max(Publication.sent_at)).where(
         Publication.channel_id == channel.id, Publication.platform == p.platform,

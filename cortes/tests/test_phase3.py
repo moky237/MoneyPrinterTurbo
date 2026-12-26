@@ -163,6 +163,9 @@ def selection_script(req):
         return {"verdicts": [{"clip_key": k, "analysis": "faz sentido", "makes_sense_alone": 4, "hook_strength": 4,
                               "watch_to_end": 4, "start_ok": True, "end_ok": True, "distortion_risk": "baixo",
                               "verdict": "manter"} for k in keys]}
+    if req.purpose == "repeats":
+        keys = [line.split(":")[0].strip("- ").strip() for line in req.prompt.splitlines() if line.startswith("- c")]
+        return {"groups": [{"subject": k, "clip_keys": [k]} for k in keys]}
     raise AssertionError(req.purpose)
 
 
@@ -181,7 +184,7 @@ def test_selection_pipeline_validates_dedups_and_judges(s, tmp_path):
     clips = s.query(Clip).filter_by(analysis_id=an.id).all()
     sel = [c for c in clips if c.status == "selected"]
     assert sel and sel[0].first_unit == 0 and sel[0].judge["verdict"] == "manter" and sel[0].judge_score > 50
-    assert sel[0].components["version"] == "viral-v1" and "rubric" in sel[0].components
+    assert sel[0].components["version"] == "viral-v2" and "rubric" in sel[0].components
     assert an.stats["prompt_injection_detected"] is True
     # o juiz é outro provedor e não recebe as notas da 1ª avaliação
     jp = judge.seen[-1].prompt
@@ -360,3 +363,91 @@ def test_judge_adjustment_cannot_move_clip_into_third_party_segment():
     c2 = {"first": 2, "last": 6, "chunk": (2, 7), "adj": -100, "rubric": {}, "p": None}
     _apply_adjustment(c2, {"suggested_start_unit": 2, "suggested_end_unit": 8}, units, SelectionConfig())
     assert (c2["first"], c2["last"]) == (2, 6)         # recusado: sairia do bloco enviado
+
+
+DISTINCT = ["Meu avô plantava café no sul de Minas desde mil novecentos e cinquenta.",
+            "Ele acordava às quatro horas para ver a geada antes de todo mundo.",
+            "Um ano a geada levou a lavoura inteira em uma noite só.",
+            "Ele não desistiu e replantou tudo com mudas emprestadas dos vizinhos.",
+            "Cinco anos depois a fazenda produzia o dobro do que antes.",
+            "Essa teimosia virou o lema da nossa família até hoje.",
+            "Mudando de assunto, a pesquisa com peptídeos começou por acaso no laboratório.",
+            "A gente estudava a proteína do grão por outro motivo completamente diferente.",
+            "Um teste em camundongos mostrou um efeito analgésico inesperado.",
+            "O efeito durava mais tempo do que o da morfina usada como comparação.",
+            "Depois disso pedimos a patente e começou a burocracia que levou oito anos.",
+            "Hoje três grupos no exterior tentam reproduzir o resultado.",
+            "Obrigado pela conversa e até a próxima semana."]
+
+
+def _distinct_script(groups=None, alone=5):
+    def script(req):
+        if req.purpose == "map":
+            return {"summary": "Entrevista.", "language": "pt", "format": "entrevista",
+                    "participants": [{"label": "convidado 1", "role": "convidado", "description": "pesquisador"}],
+                    "chapters": [{"start_unit": 0, "end_unit": 12, "title": "Conversa", "summary": "x"}],
+                    "third_party_segments": [], "prompt_injection_detected": False}
+        if req.purpose == "propose":
+            rub = {"hook": 5, "standalone": 5, "payoff": 4, "value_emotion": 4, "clarity": 4, "quotability": 4}
+            mk = lambda a, b, t, topic: {"analysis": "completo", "start_unit": a, "end_unit": b, "topic": topic,
+                                         "context_needed": "", "title": t, "hook": "Pesquisador conta",
+                                         "alt_titles": [], "rubric": rub, "risks": "nenhum"}
+            return {"proposals": [mk(0, 5, "A geada que levou a lavoura do avô", "família e geada"),
+                                  mk(6, 11, "Analgésico do café que dura mais que morfina", "peptídeo analgésico")]}
+        if req.purpose == "judge":
+            keys = [line.split()[2] for line in req.prompt.splitlines() if line.startswith("### corte")]
+            return {"verdicts": [{"clip_key": k, "analysis": "ok", "makes_sense_alone": alone, "hook_strength": 5,
+                                  "watch_to_end": 5, "start_ok": True, "end_ok": True, "distortion_risk": "baixo",
+                                  "verdict": "manter"} for k in keys]}
+        if req.purpose == "repeats":
+            keys = [line.split(":")[0].strip("- ").strip() for line in req.prompt.splitlines() if line.startswith("- c")]
+            return {"groups": groups(keys) if groups else [{"subject": k, "clip_keys": [k]} for k in keys]}
+        raise AssertionError(req.purpose)
+    return script
+
+
+def _run(s, tmp_path, script, **cfg):
+    a, tr = _asset_with_transcript(s, tmp_path, DISTINCT)
+    prov = FakeProvider(script)
+    an = pipeline.select_clips(s, a, tr, LLMRouter(s, roles={"main": prov, "judge": prov}, max_calls_day=50),
+                               pipeline.SelectionConfig(min_s=8, max_s=60, keep_threshold=50, min_clips=0, **cfg))
+    return an, s.query(Clip).filter_by(analysis_id=an.id).order_by(Clip.start_s).all(), prov
+
+
+def test_distinct_subjects_both_selected_and_judge_sees_screen_text(s, tmp_path):
+    an, clips, prov = _run(s, tmp_path, _distinct_script())
+    assert [c.status for c in clips] == ["selected", "selected"]
+    jp = next(r for r in prov.seen if r.purpose == "judge").prompt
+    assert "Texto na tela" in jp and "Pesquisador conta" in jp and "rubric" not in jp
+
+
+def test_same_subject_keeps_only_the_best(s, tmp_path):
+    """Pedido do usuário (2026-12-25): cortes do mesmo assunto não podem sair repetidos."""
+    an, clips, _ = _run(s, tmp_path, _distinct_script(groups=lambda ks: [{"subject": "mesmo", "clip_keys": ks}]))
+    st = sorted(c.status for c in clips)
+    assert st == ["rejected", "selected"]
+    rej = next(c for c in clips if c.status == "rejected")
+    assert rej.reject_reason.startswith("repetido: mesmo assunto de") and an.stats["repeat_groups"]
+
+
+def test_repeat_grouping_failure_falls_back_to_rule(s, tmp_path):
+    base = _distinct_script()
+
+    def script(req):
+        if req.purpose == "repeats":
+            return "não é json"
+        return base(req)
+    an, clips, _ = _run(s, tmp_path, script)
+    assert [c.status for c in clips] == ["selected", "selected"] and an.stats["repeat_origin"] == "regra"
+
+
+def test_clip_needing_context_is_dropped(s, tmp_path):
+    """'Faz sentido sozinho' 3/5 = espectador precisa adivinhar quem fala/do que se trata: não vai ao ar."""
+    an, clips, _ = _run(s, tmp_path, _distinct_script(alone=3))
+    assert clips and all(c.status == "rejected" and "sem contexto suficiente" in c.reject_reason for c in clips)
+
+
+def test_max_clips_per_video(s, tmp_path):
+    an, clips, _ = _run(s, tmp_path, _distinct_script(), max_clips=1)
+    assert sorted(c.status for c in clips) == ["rejected", "selected"]
+    assert any("acima do máximo por vídeo" in c.reject_reason for c in clips)

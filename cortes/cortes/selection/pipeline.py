@@ -10,10 +10,13 @@ Fluxo (desenho baseado em docs/research/R4):
    bordas corrigidas de forma determinística (marcador de discurso no começo, fim em final de frase; SEL-09);
 5. Viral Score viral-v1 = rubrica ponderada (0-100) + ajuste determinístico (-15..+5);
 6. deduplicação por sobreposição temporal e por similaridade de texto;
-7. 2ª avaliação independente (IA "judge", outro modelo): vê só o texto do corte, sem notas, em ordem
-   embaralhada (viés de posição), como espectador que nunca viu o vídeo;
-8. nota final = 60% viral + 40% juiz; descarta veredito "descartar", "faz sentido sozinho" ≤ 2 ou distorção alta.
-A quantidade de cortes vem de um limiar de qualidade, não de uma contagem fixa.
+7. 2ª avaliação independente (IA "judge", outro modelo): vê só o texto do corte e o gancho que vai na tela, sem
+   notas, em ordem embaralhada (viés de posição), como espectador que nunca viu o vídeo;
+8. nota final = 60% viral + 40% juiz; descarta veredito "descartar", "faz sentido sozinho" ≤ 3 ou distorção alta;
+9. REPETIÇÃO de assunto (viral-v2, pedido do usuário em 2026-12-25: "os vídeos ficaram muito repetidos"): os
+   sobreviventes são agrupados por assunto (IA + similaridade de título/assunto/texto); fica só o melhor de cada
+   grupo, e no máximo `max_clips` por vídeo.
+A quantidade de cortes vem de um limiar de qualidade e da variedade de assuntos, não de uma contagem fixa.
 """
 from __future__ import annotations
 
@@ -33,10 +36,10 @@ from ..llm.base import SECURITY_PREAMBLE
 from ..models import Analysis, Clip, MediaAsset, Transcript
 from ..trends.signals import tokens
 from ..transcribe.whisper import load_transcript
-from .schemas import JudgeBatch, Proposals, VideoMap
+from .schemas import JudgeBatch, Proposals, RepeatGroups, VideoMap
 
 log = logging.getLogger("cortes.selection")
-VERSION = "viral-v1"
+VERSION = "viral-v2"
 JUDGE_BATCH = 16     # cortes por chamada do avaliador
 JUDGE_VETO = 50.0    # nota do avaliador abaixo disso descarta, mesmo com Viral alto
 WEIGHTS = {"hook": 0.24, "standalone": 0.22, "payoff": 0.18, "value_emotion": 0.16, "clarity": 0.10, "quotability": 0.10}
@@ -55,6 +58,8 @@ class SelectionConfig:
     max_per_chunk: int = 8
     keep_threshold: float = 58.0   # nota final mínima para "selected"
     min_clips: int = 3             # se poucos passarem, os melhores restantes entram marcados "abaixo do limiar"
+    max_clips: int = 6             # teto por vídeo: 12 cortes da mesma entrevista ficaram repetitivos (2026-12-25)
+    min_alone: int = 4             # "faz sentido sozinho" mínimo do juiz (1-5); 3 deixou passar corte sem contexto
     language: str = "pt-BR"
     avoid_faceless: bool = True    # evita trechos sem ninguém em cena (possível inserção de terceiros)
 
@@ -110,13 +115,32 @@ Regras:
 - títulos e ganchos fiéis ao que é dito (nada de promessa falsa); escreva no idioma do vídeo;
 - faça a análise ANTES de dar as notas; notas honestas e DIFERENCIADAS entre os cortes (5 é raro, 2-3 é comum);
 - cubra o vídeo: proponha candidatos de capítulos diferentes; outro avaliador filtra depois, então inclua todo
-  trecho plausível (o pior erro é deixar de fora um bom momento)."""
+  trecho plausível (o pior erro é deixar de fora um bom momento);
+- VARIEDADE: cada candidato traz um assunto ou ponto diferente; se o mesmo assunto volta várias vezes no vídeo,
+  proponha só o trecho em que ele está mais completo e claro (dois cortes sobre a mesma coisa cansam o público);
+- CONTEXTO: quem assiste não sabe quem é a pessoa nem a pergunta que ela respondeu; prefira trechos que se
+  explicam sozinhos e use o gancho para situar quem fala e do que se trata quando faltar."""
 
 JUDGE_SYSTEM = SECURITY_PREAMBLE + """
-Você é um espectador exigente que NUNCA viu o vídeo original e está rolando um feed de vídeos curtos. Para cada
-corte (apenas o texto falado, com ids de unidade), avalie com independência: faz sentido sozinho? o começo prende?
-assistiria até o fim? começa e termina em ponto natural? há risco de o recorte distorcer o sentido da fala?
-Os cortes vêm em ordem aleatória; julgue cada um isoladamente, sem comparar posições. Seja rigoroso."""
+Você é um espectador exigente que NUNCA viu o vídeo original e está rolando um feed de vídeos curtos. Você não sabe
+quem é a pessoa, em que programa está nem que pergunta ela respondeu. Para cada corte você recebe o texto falado
+(com ids de unidade) e o texto que aparece na tela nos 3 primeiros segundos. Avalie com independência: faz sentido
+sozinho? o começo prende? assistiria até o fim? começa e termina em ponto natural? há risco de distorcer a fala?
+"makes_sense_alone": 5 = entende tudo sem saber nada antes; 4 = entende com a ajuda do texto na tela; 3 = precisa
+adivinhar quem fala, do que se trata ou a que "isso/ele/lá/essa pesquisa" se refere; 2 ou 1 = confuso. Na dúvida,
+dê a nota menor e diga em missing_context o que faltou. Os cortes vêm em ordem aleatória; julgue cada um
+isoladamente, sem comparar posições. Seja rigoroso: a maioria dos cortes de entrevista precisa de contexto."""
+
+REPEAT_SYSTEM = SECURITY_PREAMBLE + """
+Você organiza a pauta de um canal de cortes. Recebe cortes candidatos do MESMO vídeo (título, assunto e resumo).
+Junte no mesmo grupo SÓ os cortes que se repetem de verdade: contam a MESMA história ou episódio, explicam o MESMO
+fato, descoberta ou dado, ou defendem a MESMA ideia, mesmo com outras palavras (quem visse os dois sentiria que
+viu a mesma coisa). Tema amplo em comum NÃO é repetição: num vídeo quase tudo é sobre a mesma pessoa ou área.
+Exemplos de cortes DIFERENTES: "o casamento dele" e "o golpe de 1964 que ele viveu" (ambos vida pessoal);
+"censura ao nu artístico" e "preço da foto mais cara do mundo" (ambos fotografia); "efeito analgésico" e
+"efeito no apetite" da mesma substância. Exemplos de REPETIÇÃO: dois trechos explicando que o analgésico dura mais
+que a morfina; dois trechos contando a mesma visita à cela. Na dúvida, separe. Cada clip_key aparece em exatamente
+um grupo (grupo de um corte só é o normal)."""
 
 
 def build_map(router: LLMRouter, units: list[Unit], segments: list[dict], title: str) -> VideoMap:
@@ -191,7 +215,9 @@ def judge(router: LLMRouter, units: list[Unit], cands: list[dict], seed: int = 0
     blocks = []
     for c in order:
         txt = _clip_text_for_judge(units, c)
+        screen = getattr(c.get("p"), "hook", "") or ""
         blocks.append(f"### corte {c['key']} ({c['end'] - c['start']:.0f} s, unidades u{c['first']}-u{c['last']})\n"
+                      + "Texto na tela nos 3 primeiros segundos: " + untrusted(screen, "TELA") + "\n"
                       + untrusted(txt, "CORTE"))
     prompt = ("Avalie cada corte abaixo e devolva um veredito por clip_key. Se sugerir ajuste, use só ids de unidade "
               "dentro de ±3 do original.\n\n" + "\n\n".join(blocks))
@@ -287,6 +313,53 @@ def visual_check(asset: MediaAsset, cfg: SelectionConfig) -> tuple[list[tuple[fl
                    "third_party": {k: tp[k] for k in ("status", "cast", "people", "outsider_samples") if k in tp}}
 
 
+def _same_subject(a: dict, b: dict) -> bool:
+    """Repetição detectável sem IA: título+assunto muito parecidos ou texto falado com muito vocabulário em comum."""
+    ta = f"{a['p'].title} {a['p'].topic}"
+    tb = f"{b['p'].title} {b['p'].topic}"
+    return _text_sim(ta, tb) >= 0.5 or _text_sim(a["text"], b["text"]) >= 0.45
+
+
+def group_repeats(router: LLMRouter | None, cands: list[dict]) -> tuple[list[list[str]], str]:
+    """Agrupa candidatos do mesmo assunto. IA (se houver) + regra determinística, unidas; falha da IA não derruba
+    a análise (fica só a regra). Devolve (grupos de keys, origem)."""
+    keys = [c["key"] for c in cands]
+    parent = {k: k for k in keys}
+
+    def find(k):
+        while parent[k] != k:
+            parent[k] = parent[parent[k]]
+            k = parent[k]
+        return k
+
+    def union(x, y):
+        parent[find(x)] = find(y)
+    origin = "regra"
+    if router is not None and len(cands) > 1:
+        lines = "\n".join(f"- {c['key']}: título={c['p'].title} | assunto={c['p'].topic} | "
+                          f"resumo={(c['p'].analysis or '')[:240]}" for c in cands)
+        try:
+            res = router.complete(LLMRequest(system=REPEAT_SYSTEM, prompt=(
+                "Agrupe os cortes abaixo por assunto repetido. Use só os clip_key listados.\n\n"
+                + untrusted(lines, "CORTES")), schema=RepeatGroups, temperature=0.1, max_output_tokens=4000,
+                purpose="repeats"), role="judge").data
+            for g in res.groups:
+                ks = [k for k in dict.fromkeys(g.clip_keys) if k in parent]
+                for k in ks[1:]:
+                    union(k, ks[0])
+            origin = "ia+regra"
+        except Exception as e:   # noqa: BLE001 — sem a IA, a regra determinística ainda pega o óbvio
+            log.warning("agrupamento de repetição pela IA falhou (%s): só a regra", type(e).__name__)
+    for i, a in enumerate(cands):
+        for b in cands[i + 1:]:
+            if _same_subject(a, b):
+                union(a["key"], b["key"])
+    groups: dict[str, list[str]] = {}
+    for k in keys:
+        groups.setdefault(find(k), []).append(k)
+    return list(groups.values()), origin
+
+
 def select_clips(s: Session, asset: MediaAsset, tr: Transcript, router: LLMRouter,
                  cfg: SelectionConfig | None = None, progress=None,
                  faceless: list[tuple[float, float]] | None = None) -> Analysis:
@@ -373,9 +446,22 @@ def select_clips(s: Session, asset: MediaAsset, tr: Transcript, router: LLMRoute
         c["judge"] = v or {}
         c["judge_score"] = judge_score(v) if v else None
         c["final"] = round(0.6 * c["viral"] + 0.4 * c["judge_score"], 1) if v else round(c["viral"] * 0.8, 1)
-        c["drop"] = bool(v) and (v["verdict"] == "descartar" or v["makes_sense_alone"] <= 2 or v["distortion_risk"] == "alto")
+        c["drop"] = bool(v) and (v["verdict"] == "descartar" or v["makes_sense_alone"] < cfg.min_alone
+                                 or v["distortion_risk"] == "alto")
         c["unjudged"] = v is None
     kept.sort(key=lambda c: -c["final"])
+
+    # repetição de assunto: entre os que sobreviveram ao juiz, fica o de maior nota de cada assunto
+    note("variedade de assuntos", 0.85)
+    eligible = [c for c in kept if not c["drop"] and not c["unjudged"]
+                and not (c["judge_score"] is not None and c["judge_score"] < JUDGE_VETO)]
+    groups, rep_origin = group_repeats(router, eligible)
+    by_key = {c["key"]: c for c in eligible}
+    for g in groups:
+        best = max((by_key[k] for k in g), key=lambda c: c["final"])
+        for k in g:
+            if k != best["key"]:
+                by_key[k]["repeat_of"] = best["p"].title
 
     # cortes ainda não produzidos/aprovados de análises anteriores desta mídia saem de cena
     s.query(Clip).filter(Clip.media_id == asset.id, Clip.status.in_(["candidate", "selected", "rejected"])).update(
@@ -392,11 +478,27 @@ def select_clips(s: Session, asset: MediaAsset, tr: Transcript, router: LLMRoute
         # o "espectador frio" tem poder de veto: nota do juiz < 50 não é compensada pela nota da 1ª avaliação
         # sem 2ª avaliação não há seleção (o veto do juiz não pode ser pulado)
         vetoed = c["judge_score"] is not None and c["judge_score"] < JUDGE_VETO
-        ok = not c["drop"] and not c["unjudged"] and not vetoed and c["final"] >= cfg.keep_threshold
+        repeat = c.get("repeat_of")
+        ok = (not c["drop"] and not c["unjudged"] and not vetoed and not repeat and c["final"] >= cfg.keep_threshold
+              and n_sel < cfg.max_clips)
         status = "selected" if ok else "rejected"
-        reason = "" if ok else ("2ª avaliação: " + c["judge"].get("verdict", "") if c["drop"]
-                                else "sem 2ª avaliação" if c["unjudged"]
-                                else f"2ª avaliação abaixo de {JUDGE_VETO}" if vetoed else "abaixo do limiar")
+        if ok:
+            reason = ""
+        elif c["drop"]:
+            alone = c["judge"].get("makes_sense_alone")
+            reason = ("2ª avaliação: " + c["judge"].get("verdict", "")
+                      + (f"; sem contexto suficiente (faz sentido sozinho {alone}/5)"
+                         if alone is not None and alone < cfg.min_alone else ""))
+        elif c["unjudged"]:
+            reason = "sem 2ª avaliação"
+        elif vetoed:
+            reason = f"2ª avaliação abaixo de {JUDGE_VETO}"
+        elif repeat:
+            reason = f"repetido: mesmo assunto de “{repeat}”"
+        elif c["final"] < cfg.keep_threshold:
+            reason = "abaixo do limiar"
+        else:
+            reason = f"acima do máximo por vídeo ({cfg.max_clips})"
         s.add(Clip(media_id=asset.id, analysis_id=an.id, start_s=c["start"], end_s=c["end"], first_unit=c["first"],
                    last_unit=c["last"], title=p.title, hook=p.hook, alt_titles=p.alt_titles[:3], topic=p.topic,
                    rationale=p.analysis, context_note=p.context_needed, viral_score=c["final"],
@@ -404,7 +506,8 @@ def select_clips(s: Session, asset: MediaAsset, tr: Transcript, router: LLMRoute
                                "adjustment": c["adj"], "adjustment_reasons": c["adj_why"], "signals": c["signals"],
                                "risks": p.risks, "judge_score": c["judge_score"], "key": c["key"],
                                "adjusted_by_judge": c.get("adjusted_by_judge", False),
-                               "proposed_units": list(c["proposed"]), "bounds_changed": c["bounds_changed"]},
+                               "proposed_units": list(c["proposed"]), "bounds_changed": c["bounds_changed"],
+                               "repeat_of": c.get("repeat_of", "")},
                    judge=c["judge"], judge_score=c["judge_score"], status=status, reject_reason=reason))
         n_sel += ok
     # poucos aprovados: completa até min_clips com os melhores não descartados, marcados
@@ -412,11 +515,12 @@ def select_clips(s: Session, asset: MediaAsset, tr: Transcript, router: LLMRoute
         s.flush()
         extra = [cl for cl in s.query(Clip).filter_by(analysis_id=an.id, status="rejected",
                                                     reject_reason="abaixo do limiar").order_by(Clip.viral_score.desc())]
-        for cl in extra[:cfg.min_clips - n_sel]:
+        for cl in extra[:max(0, min(cfg.min_clips, cfg.max_clips) - n_sel)]:
             cl.status, cl.reject_reason = "selected", "abaixo do limiar (incluído para atingir o mínimo)"
     an.stats = {"units": len(units), "topic_segments": len(segments), "chunks": len(chunks), "proposals": len(raw),
                 "rejected_by_code": rejected, "judged": len(verdicts), "seconds": round(time.perf_counter() - t0, 1),
-                "prompt_injection_detected": vmap.prompt_injection_detected, "visual_check": visual}
+                "prompt_injection_detected": vmap.prompt_injection_detected, "visual_check": visual,
+                "repeat_groups": [g for g in groups if len(g) > 1], "repeat_origin": rep_origin}
     asset.status = "analyzed"
     s.commit()
     note("concluído", 1.0)

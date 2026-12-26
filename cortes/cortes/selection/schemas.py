@@ -49,7 +49,10 @@ class Proposal(BaseModel):
     topic: str
     context_needed: str = Field(description="contexto que o espectador precisaria e não está no trecho; '' se nenhum")
     title: str = Field(description="título curto e fiel ao conteúdo (sem clickbait falso), até 70 caracteres")
-    hook: str = Field(description="texto de abertura para a tela nos primeiros segundos, até 60 caracteres, fiel")
+    hook: str = Field(description=(
+        "texto na tela nos 3 primeiros segundos, até 60 caracteres, fiel. Quem rola o feed não sabe QUEM fala nem DO "
+        "QUE se trata: se o trecho não deixa isso claro sozinho, o gancho situa (ex.: 'Pesquisador da Embrapa explica "
+        "por que...', 'Verissimo conta quando foi astrólogo')"))
     alt_titles: list[str] = Field(default_factory=list, description="2 alternativas de título")
     rubric: Rubric
     risks: str = Field(description="riscos: tirar a fala de contexto, depender de visual, conteúdo de terceiros...")
@@ -62,6 +65,9 @@ class Proposals(BaseModel):
 class JudgeVerdict(BaseModel):
     clip_key: str
     analysis: str = Field(description="leitura de um espectador frio que nunca viu o vídeo")
+    missing_context: str = Field(default="", description=(
+        "o que esse espectador NÃO entenderia (quem fala, a que pergunta responde, a que 'isso/ele/lá' se refere); "
+        "'' se nada falta"))
     makes_sense_alone: int = Field(ge=1, le=5)
     hook_strength: int = Field(ge=1, le=5)
     watch_to_end: int = Field(ge=1, le=5, description="assistiria até o fim?")
@@ -75,3 +81,12 @@ class JudgeVerdict(BaseModel):
 
 class JudgeBatch(BaseModel):
     verdicts: list[JudgeVerdict]
+
+
+class RepeatGroup(BaseModel):
+    subject: str = Field(description="o assunto/ponto em comum, em poucas palavras")
+    clip_keys: list[str]
+
+
+class RepeatGroups(BaseModel):
+    groups: list[RepeatGroup]
